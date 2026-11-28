@@ -25,6 +25,9 @@ pub const KEY_MAP: &[(&str, &str)] = &[
     ("SOC", "soc_bms"),
     ("HV_V", "pack_voltage"),
     ("HV_A", "pack_current"),
+    // Pack power in W as the dongle computes it. Preferred over V x I by
+    // Sample::power_kw, and the same number MeatHandler's charge alerts use.
+    ("HV_W", "pack_power_w"),
     ("SOH", "soh"),
     ("HV_T_MIN", "batt_min_temp"),
     ("HV_T_MAX", "batt_max_temp"),

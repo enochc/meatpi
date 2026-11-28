@@ -28,6 +28,9 @@ impl Sample {
     /// Instantaneous pack power. Positive means the car is drawing from the
     /// battery, negative means regen or charging.
     pub fn power_kw(&self) -> Option<f64> {
+        if let Some(w) = self.get("pack_power_w") {
+            return Some(w / 1000.0);
+        }
         Some(self.get("pack_voltage")? * self.get("pack_current")? / 1000.0)
     }
 
@@ -72,6 +75,15 @@ mod charge_tests {
         s.insert("pack_current", -20.0);
         s.insert("speed", 40.0);
         assert_eq!(s.is_charging(), Some(false));
+    }
+
+    #[test]
+    fn uses_reported_pack_power_without_voltage_or_current() {
+        let mut s = Sample::default();
+        s.insert("pack_power_w", -3265.0);
+        s.insert("speed", 0.0);
+        assert_eq!(s.is_charging(), Some(true));
+        assert_eq!(s.power_kw(), Some(-3.265));
     }
 
     #[test]

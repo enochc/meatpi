@@ -13,6 +13,7 @@ export component StatTile inherits Rectangle {
     border-width: 1px;
     border-color: Theme.border;
     min-height: 78px;
+    min-width: 0px;
 
     VerticalLayout {
         padding: 14px;
@@ -30,11 +31,17 @@ export component StatTile inherits Rectangle {
             spacing: 5px;
             alignment: start;
 
+            // Elide rather than grow: a Text's minimum width is its full text,
+            // and one long value would push the whole tile grid off a phone
+            // screen.
             Text {
                 text: root.value;
                 color: root.accent;
                 font-size: 23px;
                 font-weight: 700;
+                overflow: elide;
+                min-width: 0px;
+                horizontal-stretch: 1;
             }
 
             VerticalLayout {

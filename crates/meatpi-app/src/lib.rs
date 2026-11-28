@@ -266,10 +266,14 @@ fn to_telemetry(s: &Sample) -> Telemetry {
     };
 
     let charging = s.is_charging();
+    // Short enough for half a phone screen: a longer value would widen the
+    // tile grid past the window. "Plugged in" also covers the case where
+    // charging cannot be judged (no power reading), rather than claiming
+    // "not charging".
     let charge_text = SharedString::from(match (charging, s.is_plugged()) {
         (Some(true), _) => "Charging",
-        (_, Some(true)) => "Plugged in, not charging",
-        (_, Some(false)) => "Not plugged in",
+        (_, Some(true)) => "Plugged in",
+        (_, Some(false)) => "Unplugged",
         (Some(false), None) => "Not charging",
         (None, None) => "—",
     });

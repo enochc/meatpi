@@ -202,7 +202,9 @@ component Header inherits Panel {
                 text <=> root.remote-url;
                 enabled: !root.connected;
             }
-            if root.remote: HorizontalLayout {
+            // Stacked, not side by side: a Fluent LineEdit has a 160 px
+            // minimum width, and two of them overflow a 360 px phone.
+            if root.remote: VerticalLayout {
                 spacing: 8px;
                 LineEdit {
                     placeholder-text: "User";
@@ -218,7 +220,7 @@ component Header inherits Panel {
                     horizontal-stretch: 1;
                 }
             }
-            if !root.remote: HorizontalLayout {
+            if !root.remote: VerticalLayout {
                 spacing: 8px;
                 LineEdit {
                     placeholder-text: "Adapter address";
