@@ -11,11 +11,28 @@
 //! 3. The action becomes a Home Assistant service call (`MH_HA_URL`,
 //!    `MH_HA_TOKEN`).
 //!
-//! The reply is JSON with a short `say` line for the phone to speak.
+//! The reply is JSON with a short `say` line for the phone to speak, and
+//! `can_refresh` when the command looked like it was for a device that isn't
+//! in the list; the phone then offers `POST /api/voice/refresh`, which reloads
+//! the devices from Home Assistant.
 //! Without `MH_HA_TOKEN` the route still works but only answers questions.
+//!
+//! The device list is read from Home Assistant once at startup (retrying until
+//! it answers) and again only on a manual refresh.
+//!
+//! A background thread keeps the LLM warm. On a cold start the EVK takes
+//! about 45 s to read the device list before it can answer, so the thread
+//! sends one throwaway request whenever llama-server comes up (MeatHandler
+//! start, EVK reboot, crash) and after a refresh changes the list. Real
+//! commands then only read their own few words.
 
 use std::{
-    sync::{Arc, Mutex},
+    collections::hash_map::DefaultHasher,
+    hash::{Hash, Hasher},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -32,14 +49,23 @@ use serde_json::{json, Value};
 /// Domains worth offering to the model. Everything else in Home Assistant
 /// (sensors, updates, persons...) only makes the prompt longer.
 const DOMAINS: [&str; 9] = ["light", "switch", "fan", "cover", "lock", "climate", "media_player", "scene", "script"];
-const ENTITY_TTL: Duration = Duration::from_secs(600);
+/// How often to retry loading the device list while Home Assistant isn't answering.
+const ENTITY_RETRY: Duration = Duration::from_secs(30);
+/// How often it checks llama-server is up. Restarting llama-server takes at
+/// least 6 s (5 s back-off plus loading), so a restart can't slip between checks.
+const HEALTH_EVERY: Duration = Duration::from_secs(5);
 
 pub struct Voice {
     token: String,
     llm_url: String,
     ha_url: Option<String>,
     ha_token: Option<String>,
-    entities: Mutex<Option<(Instant, Arc<Vec<Entity>>)>>,
+    entities: Mutex<Arc<Vec<Entity>>>,
+    /// Bumped each time llama-server comes (back) up: its prompt cache is empty.
+    llm_epoch: AtomicU64,
+    /// (prompt fingerprint, epoch) the LLM's cache currently holds. Held
+    /// while warming, so two warm-ups never run at once.
+    warmed: Mutex<Option<(u64, u64)>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -77,12 +103,39 @@ impl Voice {
             tracing::warn!("MH_HA_TOKEN not set, voice can answer questions but not control devices");
         }
         tracing::info!(%llm_url, ha = ?ha_url, "voice commands on");
-        Some(Self { token: token.trim().to_string(), llm_url, ha_url, ha_token, entities: Mutex::new(None) })
+        Some(Self {
+            token: token.trim().to_string(),
+            llm_url,
+            ha_url,
+            ha_token,
+            entities: Mutex::new(Arc::new(Vec::new())),
+            llm_epoch: AtomicU64::new(0),
+            warmed: Mutex::new(None),
+        })
     }
 }
 
+/// The voice routes, plus the background thread that keeps the device list
+/// fresh and the LLM warm.
 pub fn router(voice: Voice) -> Router {
-    Router::new().route("/api/voice", post(handle)).with_state(Arc::new(voice))
+    let voice = Arc::new(voice);
+    let bg = voice.clone();
+    std::thread::Builder::new()
+        .name("voice-warm".into())
+        .spawn(move || keep_warm(&bg))
+        .expect("spawn voice-warm thread");
+    Router::new()
+        .route("/api/voice", post(handle))
+        .route("/api/voice/refresh", post(refresh))
+        .with_state(voice)
+}
+
+fn authorized(v: &Voice, headers: &HeaderMap) -> bool {
+    headers
+        .get("authorization")
+        .and_then(|h| h.to_str().ok())
+        .and_then(|h| h.strip_prefix("Bearer "))
+        .is_some_and(|t| t.trim() == v.token)
 }
 
 #[derive(Deserialize)]
@@ -91,12 +144,7 @@ struct VoiceRequest {
 }
 
 async fn handle(State(v): State<Arc<Voice>>, headers: HeaderMap, Json(req): Json<VoiceRequest>) -> Response {
-    let ok_token = headers
-        .get("authorization")
-        .and_then(|h| h.to_str().ok())
-        .and_then(|h| h.strip_prefix("Bearer "))
-        .is_some_and(|t| t.trim() == v.token);
-    if !ok_token {
+    if !authorized(&v, &headers) {
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
     let text = req.text.trim().to_string();
@@ -113,6 +161,41 @@ async fn handle(State(v): State<Arc<Voice>>, headers: HeaderMap, Json(req): Json
     }
 }
 
+/// `POST /api/voice/refresh`: reload the devices from Home Assistant now and,
+/// if the list changed, warm the LLM with it before answering, so the retry
+/// that usually follows is fast. Can take up to a minute when it warms.
+async fn refresh(State(v): State<Arc<Voice>>, headers: HeaderMap) -> Response {
+    if !authorized(&v, &headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    let result = tokio::task::spawn_blocking(move || {
+        let started = Instant::now();
+        let diff = v.refresh_entities()?;
+        let warmed = match v.ensure_warm() {
+            Ok(w) => w,
+            Err(e) => {
+                tracing::warn!("voice: warm-up after refresh failed: {e:#}");
+                false
+            }
+        };
+        tracing::info!(devices = diff.count, added = ?diff.added, removed = ?diff.removed, warmed, "voice: devices refreshed");
+        anyhow::Ok(json!({
+            "ok": true,
+            "devices": diff.count,
+            "added": diff.added,
+            "removed": diff.removed,
+            "warmed": warmed,
+            "ms": started.elapsed().as_millis() as u64,
+        }))
+    })
+    .await;
+    match result {
+        Ok(Ok(body)) => Json(body).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_GATEWAY, format!("could not read devices from Home Assistant: {e:#}")).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("refresh failed: {e}")).into_response(),
+    }
+}
+
 fn run(v: &Voice, text: &str) -> Value {
     let started = Instant::now();
     let entities = v.entities();
@@ -126,15 +209,20 @@ fn run(v: &Voice, text: &str) -> Value {
         Err(e) => {
             tracing::warn!("voice: llm failed: {e:#}");
             return json!({ "heard": text, "ok": false, "say": "Sorry, the assistant isn't answering right now.",
-                           "error": format!("{e:#}"), "ms": think_ms });
+                           "error": format!("{e:#}"), "ms": think_ms, "can_refresh": false });
         }
     };
-    let (ok, say) = carry_out(v, &intent, text, &entities);
-    tracing::info!(text, source, action = %intent.action, entity = %intent.entity_id, ok, think_ms, "voice");
+    if source == "llm" {
+        // That request read the current prompt, so the cache is warm now.
+        v.mark_warm(&entities);
+    }
+    let out = carry_out(v, &intent, text, &entities);
+    tracing::info!(text, source, action = %intent.action, entity = %intent.entity_id, ok = out.ok, think_ms, "voice");
     json!({
         "heard": text,
-        "ok": ok,
-        "say": say,
+        "ok": out.ok,
+        "say": out.say,
+        "can_refresh": out.can_refresh,
         "source": source,
         "action": intent.action,
         "entity_id": intent.entity_id,
@@ -146,24 +234,30 @@ fn run(v: &Voice, text: &str) -> Value {
 // ---------- Home Assistant ----------
 
 impl Voice {
-    /// Controllable entities, cached for ten minutes. Empty if Home Assistant
-    /// is not configured or not answering.
+    /// The controllable devices. The background thread keeps this fresh, so
+    /// commands don't wait on Home Assistant; only if it's still empty (Home
+    /// Assistant was down at start) does a command try to load it.
     fn entities(&self) -> Arc<Vec<Entity>> {
-        let mut cache = self.entities.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some((at, list)) = cache.as_ref() {
-            if at.elapsed() < ENTITY_TTL {
-                return list.clone();
+        let list = self.entities.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if list.is_empty() {
+            if let Err(e) = self.refresh_entities() {
+                tracing::warn!("voice: could not list Home Assistant entities: {e:#}");
             }
-        }
-        let list = Arc::new(self.fetch_entities().unwrap_or_else(|e| {
-            tracing::warn!("voice: could not list Home Assistant entities: {e:#}");
-            Vec::new()
-        }));
-        // Don't cache a failure for the full TTL; retry on the next command.
-        if !list.is_empty() {
-            *cache = Some((Instant::now(), list.clone()));
+            return self.entities.lock().unwrap_or_else(|p| p.into_inner()).clone();
         }
         list
+    }
+
+    /// Reload the devices from Home Assistant. An empty answer doesn't replace
+    /// a good list (Home Assistant still starting up, or a bad token).
+    fn refresh_entities(&self) -> anyhow::Result<EntityDiff> {
+        let fresh = self.fetch_entities()?;
+        let mut cur = self.entities.lock().unwrap_or_else(|p| p.into_inner());
+        let diff = diff_entities(&cur, &fresh);
+        if !fresh.is_empty() {
+            *cur = Arc::new(fresh);
+        }
+        Ok(diff)
     }
 
     fn fetch_entities(&self) -> anyhow::Result<Vec<Entity>> {
@@ -265,28 +359,70 @@ fn confirmation(i: &Intent, name: &str) -> String {
     }
 }
 
-fn carry_out(v: &Voice, i: &Intent, text: &str, entities: &[Entity]) -> (bool, String) {
+/// What came of a command. `can_refresh` means it looked like it was meant
+/// for a device that isn't in the list, so reloading the list might help.
+#[derive(Debug, PartialEq)]
+pub struct Outcome {
+    pub ok: bool,
+    pub say: String,
+    pub can_refresh: bool,
+}
+
+fn outcome(ok: bool, say: impl Into<String>, can_refresh: bool) -> Outcome {
+    Outcome { ok, say: say.into(), can_refresh }
+}
+
+fn carry_out(v: &Voice, i: &Intent, text: &str, entities: &[Entity]) -> Outcome {
+    if let Some(o) = check(i, text, entities) {
+        return o;
+    }
+    // check() returned None: the device exists and the action fits it.
+    let name = entities.iter().find(|e| e.id == i.entity_id).map(|e| e.name.clone()).unwrap_or_default();
+    let (domain, service, data) = service_for(i, entities).expect("checked");
+    match v.call_service(&domain, service, &data) {
+        Ok(()) => outcome(true, confirmation(i, &name), false),
+        Err(e) => {
+            tracing::warn!("voice: {domain}.{service} failed: {e:#}");
+            outcome(false, format!("Home Assistant didn't accept that for {name}."), false)
+        }
+    }
+}
+
+/// Everything about an intent that can be decided without calling Home
+/// Assistant. `None` means go ahead.
+pub fn check(i: &Intent, text: &str, entities: &[Entity]) -> Option<Outcome> {
     if i.action == "answer" {
         let say = if i.say.trim().is_empty() { "I'm not sure." } else { i.say.trim() };
-        return (true, say.to_string());
+        // A spoken answer to something that wasn't a question usually means
+        // the model couldn't find the device being asked for.
+        return Some(outcome(true, say, !is_question(text)));
     }
     let Some(name) = entities.iter().find(|e| e.id == i.entity_id).map(|e| e.name.clone()) else {
-        return (false, "I couldn't tell which device you meant.".into());
+        return Some(outcome(false, "I couldn't find that device.", true));
     };
     if !plausible(i, text, entities) {
         tracing::warn!(text, entity = %i.entity_id, "voice: model picked a device the words don't mention, not acting");
-        return (false, "Sorry, I'm not sure which device you meant.".into());
+        return Some(outcome(false, "Sorry, I'm not sure which device you meant.", true));
     }
-    let Some((domain, service, data)) = service_for(i, entities) else {
-        return (false, format!("I can't do that with {name}."));
+    if service_for(i, entities).is_none() {
+        return Some(outcome(false, format!("I can't do that with {name}."), false));
+    }
+    None
+}
+
+/// What changed between two device lists.
+#[derive(Debug, PartialEq)]
+pub struct EntityDiff {
+    pub count: usize,
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+}
+
+pub fn diff_entities(old: &[Entity], new: &[Entity]) -> EntityDiff {
+    let names = |a: &[Entity], b: &[Entity]| -> Vec<String> {
+        a.iter().filter(|e| !b.contains(e)).map(|e| e.name.clone()).collect()
     };
-    match v.call_service(&domain, service, &data) {
-        Ok(()) => (true, confirmation(i, &name)),
-        Err(e) => {
-            tracing::warn!("voice: {domain}.{service} failed: {e:#}");
-            (false, format!("Home Assistant didn't accept that for {name}."))
-        }
-    }
+    EntityDiff { count: new.len(), added: names(new, old), removed: names(old, new) }
 }
 
 // ---------- Phrase matcher ----------
@@ -356,10 +492,35 @@ pub fn is_question(text: &str) -> bool {
     ASK.contains(&first)
 }
 
-/// For thermostats, locks and covers, the sentence has to say something that
-/// points at that kind of device, or a word from its name.
+/// Rooms and places people name when they mean a device there.
+const ROOMS: [&str; 40] = [
+    "kitchen", "bedroom", "bathroom", "office", "garage", "porch", "patio", "deck", "yard", "backyard",
+    "frontyard", "garden", "driveway", "living", "dining", "family", "basement", "attic", "loft", "hallway",
+    "hall", "den", "study", "nursery", "guest", "master", "laundry", "pantry", "closet", "foyer",
+    "entry", "entryway", "mudroom", "theater", "media", "pool", "upstairs", "downstairs", "outdoor", "outside",
+];
+
+/// If the sentence names a room, the device has to be in it. A small model
+/// asked for a device that isn't in its list picks the nearest one instead of
+/// saying so: on Nov 30, 2026 "turn on the garage lights", with no garage
+/// lights in the list, set the kitchen lights to 100%.
+pub fn room_matches(text: &str, e: &Entity) -> bool {
+    let t = normalize(text);
+    let device = normalize(&format!("{} {}", e.name, e.id.replace(['.', '_'], " ")));
+    ROOMS
+        .iter()
+        .filter(|r| t.contains(&format!(" {r} ")) || t.contains(&format!(" {r}s ")))
+        .all(|r| device.contains(&format!(" {r}")))
+}
+
+/// Whether to act on the model's pick. The device has to be in any room the
+/// sentence names; for thermostats, locks and covers the sentence also has to
+/// say something that points at that kind of device, or a word from its name.
 pub fn plausible(i: &Intent, text: &str, entities: &[Entity]) -> bool {
     let Some(e) = entities.iter().find(|e| e.id == i.entity_id) else { return false };
+    if !room_matches(text, e) {
+        return false;
+    }
     let hints: &[&str] = match e.domain() {
         "climate" => &["temp", "warm", "cool", "cold", "hot", "heat", "degree", "thermostat", "air", "chilly", "freezing"],
         "lock" => &["lock", "door", "deadbolt"],
@@ -483,14 +644,93 @@ pub fn messages(entities: &[Entity], text: &str) -> Vec<Value> {
     m
 }
 
-fn ask_llm(v: &Voice, text: &str, entities: &[Entity]) -> anyhow::Result<Intent> {
-    let body = json!({
+fn llm_body(entities: &[Entity], text: &str, max_tokens: u32) -> Value {
+    json!({
         "messages": messages(entities, text),
         "temperature": 0,
-        "max_tokens": 48,
+        "max_tokens": max_tokens,
         "cache_prompt": true,
         "grammar": grammar(entities, is_question(text)),
-    });
+    })
+}
+
+/// Identifies the prompt the LLM has to read: same devices, same prompt.
+pub fn fingerprint(entities: &[Entity]) -> u64 {
+    let mut h = DefaultHasher::new();
+    system_prompt(entities).hash(&mut h);
+    grammar(entities, false).hash(&mut h);
+    h.finish()
+}
+
+impl Voice {
+    fn llm_healthy(&self) -> bool {
+        ureq::get(&format!("{}/health", self.llm_url)).timeout(Duration::from_secs(3)).call().is_ok()
+    }
+
+    /// Note that the LLM has read the prompt for `entities` (a real command just did).
+    fn mark_warm(&self, entities: &[Entity]) {
+        if let Ok(mut w) = self.warmed.try_lock() {
+            *w = Some((fingerprint(entities), self.llm_epoch.load(Ordering::SeqCst)));
+        }
+    }
+
+    /// Make sure llama-server's cache holds the current prompt, by sending a
+    /// one-token request that reads it. Returns whether it had to warm.
+    fn ensure_warm(&self) -> anyhow::Result<bool> {
+        let entities = self.entities.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let want = (fingerprint(&entities), self.llm_epoch.load(Ordering::SeqCst));
+        let mut warmed = self.warmed.lock().unwrap_or_else(|p| p.into_inner());
+        if *warmed == Some(want) {
+            return Ok(false);
+        }
+        let started = Instant::now();
+        // Same system prompt, examples and grammar as a real command; only the
+        // last few words differ, and those are re-read every time anyway.
+        ureq::post(&format!("{}/v1/chat/completions", self.llm_url))
+            .timeout(Duration::from_secs(180))
+            .set("Content-Type", "application/json")
+            .send_string(&llm_body(&entities, "turn on the lights", 1).to_string())?
+            .into_string()?;
+        *warmed = Some(want);
+        tracing::info!(devices = entities.len(), secs = started.elapsed().as_secs(), "voice: LLM warmed");
+        Ok(true)
+    }
+}
+
+/// Background loop: load the devices once, then keep the LLM warm. After
+/// the first successful load the list only changes on a manual refresh.
+fn keep_warm(v: &Voice) {
+    let mut last_try: Option<Instant> = None;
+    let mut was_up = false;
+    loop {
+        let have_devices = !v.entities.lock().unwrap_or_else(|p| p.into_inner()).is_empty();
+        if !have_devices && last_try.is_none_or(|t| t.elapsed() >= ENTITY_RETRY) {
+            match v.refresh_entities() {
+                Ok(d) if d.count > 0 => tracing::info!(devices = d.count, "voice: device list loaded"),
+                Ok(_) => tracing::warn!("voice: Home Assistant listed no devices, retrying in 30 s"),
+                Err(e) => tracing::warn!("voice: could not list Home Assistant entities, retrying in 30 s: {e:#}"),
+            }
+            last_try = Some(Instant::now());
+        }
+        let up = v.llm_healthy();
+        if up && !was_up {
+            v.llm_epoch.fetch_add(1, Ordering::SeqCst);
+            tracing::info!("voice: LLM is up");
+        } else if !up && was_up {
+            tracing::warn!("voice: LLM stopped answering");
+        }
+        was_up = up;
+        if up {
+            if let Err(e) = v.ensure_warm() {
+                tracing::warn!("voice: warm-up failed: {e:#}");
+            }
+        }
+        std::thread::sleep(HEALTH_EVERY);
+    }
+}
+
+fn ask_llm(v: &Voice, text: &str, entities: &[Entity]) -> anyhow::Result<Intent> {
+    let body = llm_body(entities, text, 48);
     // ureq is built without its json feature here, so (de)serialize by hand.
     let reply = ureq::post(&format!("{}/v1/chat/completions", v.llm_url))
         .timeout(Duration::from_secs(90))
@@ -591,6 +831,57 @@ mod tests {
         assert!(plausible(&it("unlock", "lock.front_door"), "unlock the front door", &h));
         // Lights are not second-guessed.
         assert!(plausible(&it("turn_on", "light.kitchen"), "it's dark", &h));
+    }
+
+    #[test]
+    fn a_named_room_has_to_match_the_device() {
+        let h = house();
+        let kitchen = h.iter().find(|e| e.id == "light.kitchen").unwrap();
+        let porch = h.iter().find(|e| e.id == "switch.porch").unwrap();
+        // The Nov 30 mistake: garage lights asked for, kitchen lights picked.
+        assert!(!room_matches("turn on the garage lights", kitchen));
+        assert!(room_matches("turn on the kitchen lights", kitchen));
+        assert!(room_matches("it's too dark in here", kitchen));
+        assert!(room_matches("porch light off", porch));
+        assert!(!room_matches("turn off the kitchen and porch lights", porch));
+        // Room in the entity id counts too (light.office_color_lamp is "Color lamp").
+        let lamp = Entity { id: "light.office_color_lamp".into(), name: "Color lamp".into() };
+        assert!(room_matches("dim the office lamp", &lamp));
+        let it = Intent { action: "turn_on".into(), entity_id: "light.kitchen".into(), value: None, say: String::new() };
+        let o = check(&it, "turn on the garage lights", &h).unwrap();
+        assert!(!o.ok && o.can_refresh);
+    }
+
+    #[test]
+    fn refresh_is_offered_when_the_device_seems_missing() {
+        let h = house();
+        let it = |a: &str, e: &str| Intent { action: a.into(), entity_id: e.into(), value: None, say: "Sorry.".into() };
+        // The model answered a command instead of acting: maybe a new device.
+        assert!(check(&it("answer", ""), "turn on the garage lights", &h).unwrap().can_refresh);
+        // A plain question answered is just an answer.
+        assert!(!check(&it("answer", ""), "what's the capital of France", &h).unwrap().can_refresh);
+        // Unknown device, or a guard that stopped a guess.
+        assert!(check(&it("turn_on", "light.garage"), "turn on the garage", &h).unwrap().can_refresh);
+        assert!(check(&it("unlock", "lock.front_door"), "I'm home", &h).unwrap().can_refresh);
+        // Known device, impossible action: reloading won't help.
+        let o = check(&it("set_brightness", "lock.front_door"), "dim the front door lock", &h).unwrap();
+        assert!(!o.can_refresh && !o.ok);
+        // A good command goes ahead.
+        assert!(check(&it("turn_on", "light.kitchen"), "kitchen lights on", &h).is_none());
+    }
+
+    #[test]
+    fn device_list_changes_are_reported_and_change_the_fingerprint() {
+        let old = house();
+        let mut new = house();
+        new.retain(|e| e.id != "switch.porch");
+        new.push(Entity { id: "light.garage".into(), name: "Garage Lights".into() });
+        let d = diff_entities(&old, &new);
+        assert_eq!(d.added, ["Garage Lights"]);
+        assert_eq!(d.removed, ["Porch Light"]);
+        assert_eq!(d.count, 5);
+        assert_eq!(fingerprint(&old), fingerprint(&house()));
+        assert_ne!(fingerprint(&old), fingerprint(&new));
     }
 
     #[test]
