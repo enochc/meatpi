@@ -504,13 +504,47 @@ const ROOMS: [&str; 40] = [
 /// asked for a device that isn't in its list picks the nearest one instead of
 /// saying so: on Nov 30, 2026 "turn on the garage lights", with no garage
 /// lights in the list, set the kitchen lights to 100%.
+///
+/// Device names come from people typing in Composer, so a near miss counts:
+/// "porch" matches "Pourch" (one letter off), and longer words may be two off.
 pub fn room_matches(text: &str, e: &Entity) -> bool {
     let t = normalize(text);
     let device = normalize(&format!("{} {}", e.name, e.id.replace(['.', '_'], " ")));
+    let words: Vec<&str> = device.split_whitespace().collect();
     ROOMS
         .iter()
         .filter(|r| t.contains(&format!(" {r} ")) || t.contains(&format!(" {r}s ")))
-        .all(|r| device.contains(&format!(" {r}")))
+        .all(|r| words.iter().any(|w| close_enough(r, w)))
+}
+
+/// Same word, allowing a typo: one edit for words of 4+ letters, two for 7+.
+/// A plural or other ending on the device's word is fine ("bedrooms").
+fn close_enough(want: &str, word: &str) -> bool {
+    if word.starts_with(want) {
+        return true;
+    }
+    let allowed = match want.len() {
+        0..=3 => 0,
+        4..=6 => 1,
+        _ => 2,
+    };
+    // Compare against the word cut to about the same length, so endings
+    // like "s" or "lights" in "porchlights" don't count against it.
+    let cut: String = word.chars().take(want.chars().count() + allowed).collect();
+    edit_distance(want, word) <= allowed || edit_distance(want, &cut) <= allowed
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut cur = vec![i + 1; b.len() + 1];
+        for (j, cb) in b.iter().enumerate() {
+            cur[j + 1] = (prev[j] + usize::from(ca != *cb)).min(prev[j + 1] + 1).min(cur[j] + 1);
+        }
+        prev = cur;
+    }
+    prev[b.len()]
 }
 
 /// Whether to act on the model's pick. The device has to be in any room the
@@ -844,6 +878,21 @@ mod tests {
         assert!(room_matches("it's too dark in here", kitchen));
         assert!(room_matches("porch light off", porch));
         assert!(!room_matches("turn off the kitchen and porch lights", porch));
+        // A typo in the device's name still matches (the real porch light is "Pourch Lights").
+        let pourch = Entity {
+            id: "light.outdoor_plug_in_outlet_switch_pourch_lights".into(),
+            name: "Outdoor Plug-In Outlet Switch Pourch Lights".into(),
+        };
+        assert!(room_matches("turn on the porch lights", &pourch));
+        assert!(room_matches("bedroom lamp on", &Entity { id: "light.x".into(), name: "Master Bedrom Lamp".into() }));
+        // But a different room is still a different room.
+        assert!(!room_matches("turn on the garage lights", &pourch));
+        assert!(!room_matches("den lights on", &Entity { id: "light.x".into(), name: "Kitchen Lights".into() }));
+        // Rooms that are spelled alike stay apart.
+        let named = |n: &str| Entity { id: "light.x".into(), name: n.into() };
+        assert!(!room_matches("bedroom light", &named("Bathroom Light")));
+        assert!(!room_matches("garage light", &named("Garden Light")));
+        assert!(!room_matches("living room lamp", &named("Dining Room Lamp")));
         // Room in the entity id counts too (light.office_color_lamp is "Color lamp").
         let lamp = Entity { id: "light.office_color_lamp".into(), name: "Color lamp".into() };
         assert!(room_matches("dim the office lamp", &lamp));
