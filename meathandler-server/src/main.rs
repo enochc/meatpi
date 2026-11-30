@@ -11,6 +11,9 @@
 //! With `MH_HA_UPSTREAM` set (e.g. 10.43.1.77:80), a third HTTPS port
 //! (`MH_HA_ADDR`, default :8444) forwards to Home Assistant (see ha_proxy.rs).
 //!
+//! With `MH_VOICE_TOKEN` set, `POST /api/voice` takes spoken commands from the
+//! phone app and runs them through the EVK's LLM and Home Assistant (voice.rs).
+//!
 //! Ingest needs `Authorization: Bearer $MH_TOKEN`. The dashboard and read
 //! API need HTTP Basic auth when `MH_DASH_PASS` is set.
 //!
@@ -48,6 +51,7 @@ use tracing_subscriber::EnvFilter;
 mod battery_mqtt;
 mod charge_watch;
 mod ha_proxy;
+mod voice;
 
 const SCHEMA: &str = "
 PRAGMA journal_mode=WAL;
@@ -188,12 +192,19 @@ async fn main() -> anyhow::Result<()> {
     // The Slint dashboard compiled to wasm (meatpi repo: deploy/build-web.sh).
     // Gzip matters: the .wasm is ~11 MB raw, ~5 MB compressed.
     let web_dir = env_or("MH_WEB_DIR", "/usr/local/share/meathandler/web");
+    // `no-cache` makes the browser revalidate every load: a cheap 304 when the
+    // files are unchanged, the new build as soon as one is installed. Without
+    // it browsers guess a freshness period and keep running an old dashboard.
     let web_app = tower::ServiceBuilder::new()
+        .layer(tower_http::set_header::SetResponseHeaderLayer::overriding(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-cache"),
+        ))
         .layer(tower_http::compression::CompressionLayer::new())
         .service(tower_http::services::ServeDir::new(&web_dir));
 
     let reads = Router::new()
-        .route("/", get(|| async { Html(DASHBOARD) }))
+        .route("/", get(|| async { ([(axum::http::header::CACHE_CONTROL, "no-cache")], Html(DASHBOARD)) }))
         .route("/api/latest", get(latest))
         .route("/api/history", get(history))
         .route("/api/device", get(device))
@@ -204,6 +215,14 @@ async fn main() -> anyhow::Result<()> {
         .route("/healthz", get(|| async { "ok" }))
         .route("/api/wican", post(ingest))
         .with_state(state);
+    // Phone voice app (see voice.rs). Off unless MH_VOICE_TOKEN is set.
+    let app = match voice::Voice::from_env() {
+        Some(v) => app.merge(voice::router(v)),
+        None => {
+            tracing::info!("MH_VOICE_TOKEN not set, voice commands off");
+            app
+        }
+    };
 
     let http_addr: SocketAddr = env_or("MH_HTTP_ADDR", "0.0.0.0:8080").parse()?;
     let https_addr: SocketAddr = env_or("MH_HTTPS_ADDR", "0.0.0.0:8443").parse()?;

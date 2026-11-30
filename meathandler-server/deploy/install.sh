@@ -58,6 +58,10 @@ set_default MH_WEB_DIR /usr/local/share/meathandler/web
 set_default MH_HISTORY_DRIVING_SECS 0
 set_default MH_HISTORY_CHARGING_SECS 60
 set_default MH_HISTORY_IDLE_SECS 600
+# Voice commands from the phone app (POST /api/voice). The LLM is llama-server
+# on the EVK. Add MH_HA_TOKEN (a Home Assistant long-lived token) by hand.
+set_default MH_VOICE_TOKEN "$(openssl rand -hex 24)"
+set_default MH_LLM_URL http://10.43.1.211:8080
 set_default MH_HTTP_ADDR 0.0.0.0:8080
 set_default MH_HTTPS_ADDR 0.0.0.0:8443
 set_default RUST_LOG info
