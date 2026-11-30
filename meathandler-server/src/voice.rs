@@ -141,6 +141,9 @@ fn authorized(v: &Voice, headers: &HeaderMap) -> bool {
 #[derive(Deserialize)]
 struct VoiceRequest {
     text: String,
+    /// The room the phone thinks it's in (from its Wi-Fi node or GPS), if any.
+    #[serde(default)]
+    room: Option<String>,
 }
 
 async fn handle(State(v): State<Arc<Voice>>, headers: HeaderMap, Json(req): Json<VoiceRequest>) -> Response {
@@ -152,7 +155,8 @@ async fn handle(State(v): State<Arc<Voice>>, headers: HeaderMap, Json(req): Json
         return (StatusCode::BAD_REQUEST, "text must be 1-500 characters").into_response();
     }
     // Everything below blocks (ureq), so run it off the async workers.
-    match tokio::task::spawn_blocking(move || run(&v, &text)).await {
+    let room = req.room.map(|r| r.trim().to_string()).filter(|r| !r.is_empty() && r.len() <= 60);
+    match tokio::task::spawn_blocking(move || run(&v, &text, room.as_deref())).await {
         Ok(body) => Json(body).into_response(),
         Err(e) => {
             tracing::error!("voice task failed: {e}");
@@ -196,10 +200,15 @@ async fn refresh(State(v): State<Arc<Voice>>, headers: HeaderMap) -> Response {
     }
 }
 
-fn run(v: &Voice, text: &str) -> Value {
+fn run(v: &Voice, heard: &str, room: Option<&str>) -> Value {
     let started = Instant::now();
     let entities = v.entities();
-    let (intent, source) = match match_phrase(text, &entities) {
+    // The phrase matcher only ever sees what was said: it matches whole
+    // device names, and "in the office" would make it pick the light called
+    // "Office" for "turn on the lamp". The model and the guards get the room.
+    let (text, room_used) = with_room(heard, room, &entities);
+    let text = text.as_str();
+    let (intent, source) = match match_phrase(heard, &entities) {
         Some(i) => (Ok(i), "matcher"),
         None => (ask_llm(v, text, &entities), "llm"),
     };
@@ -208,7 +217,7 @@ fn run(v: &Voice, text: &str) -> Value {
         Ok(i) => i,
         Err(e) => {
             tracing::warn!("voice: llm failed: {e:#}");
-            return json!({ "heard": text, "ok": false, "say": "Sorry, the assistant isn't answering right now.",
+            return json!({ "heard": heard, "ok": false, "say": "Sorry, the assistant isn't answering right now.",
                            "error": format!("{e:#}"), "ms": think_ms, "can_refresh": false });
         }
     };
@@ -219,7 +228,8 @@ fn run(v: &Voice, text: &str) -> Value {
     let out = carry_out(v, &intent, text, &entities);
     tracing::info!(text, source, action = %intent.action, entity = %intent.entity_id, ok = out.ok, think_ms, "voice");
     json!({
-        "heard": text,
+        "heard": heard,
+        "room": room_used,
         "ok": out.ok,
         "say": out.say,
         "can_refresh": out.can_refresh,
@@ -490,6 +500,38 @@ pub fn is_question(text: &str) -> bool {
         return false;
     }
     ASK.contains(&first)
+}
+
+/// Add the phone's room to a command that doesn't name one: "turn on the
+/// light" in the office becomes "turn on the light in the office", and the
+/// room guard then keeps the model to devices there. Only when some device's
+/// name or entity id has the room in it; otherwise the room is ignored rather
+/// than blocking every command. Returns the text to use and the room used.
+pub fn with_room(text: &str, room: Option<&str>, entities: &[Entity]) -> (String, Option<String>) {
+    let Some(room) = room else { return (text.to_string(), None) };
+    let t = normalize(text);
+    if ROOMS.iter().any(|r| t.contains(&format!(" {r} ")) || t.contains(&format!(" {r}s "))) {
+        return (text.to_string(), None); // the sentence already says where
+    }
+    // "Living Room" -> ["living"]; "room" itself says nothing.
+    let room_words: Vec<String> = normalize(room)
+        .split_whitespace()
+        .filter(|w| *w != "room" && w.len() >= 3)
+        .map(str::to_string)
+        .collect();
+    if room_words.is_empty() {
+        return (text.to_string(), None);
+    }
+    let in_room = |e: &Entity| {
+        let device = normalize(&format!("{} {}", e.name, e.id.replace(['.', '_'], " ")));
+        let words: Vec<&str> = device.split_whitespace().collect();
+        room_words.iter().all(|r| words.iter().any(|w| close_enough(r, w)))
+    };
+    if !entities.iter().any(in_room) {
+        return (text.to_string(), None);
+    }
+    let trimmed = text.trim().trim_end_matches(['.', '!', '?']);
+    (format!("{trimmed} in the {}", room.trim().to_lowercase()), Some(room.trim().to_string()))
 }
 
 /// Rooms and places people name when they mean a device there.
@@ -899,6 +941,25 @@ mod tests {
         let it = Intent { action: "turn_on".into(), entity_id: "light.kitchen".into(), value: None, say: String::new() };
         let o = check(&it, "turn on the garage lights", &h).unwrap();
         assert!(!o.ok && o.can_refresh);
+    }
+
+    #[test]
+    fn the_phones_room_fills_in_when_the_sentence_names_none() {
+        let mut h = house();
+        h.push(Entity { id: "light.office_color_lamp".into(), name: "Color lamp".into() });
+        let (t, r) = with_room("Turn on the light.", Some("Kitchen"), &h);
+        assert_eq!((t.as_str(), r.as_deref()), ("Turn on the light in the kitchen", Some("Kitchen")));
+        // Room found through the entity id.
+        assert_eq!(with_room("dim the lamp", Some("Office"), &h).1.as_deref(), Some("Office"));
+        // The sentence's own room wins.
+        assert_eq!(with_room("turn on the porch light", Some("Kitchen"), &h).0, "turn on the porch light");
+        // A room with no devices, or none at all, changes nothing.
+        assert_eq!(with_room("turn on the light", Some("Garage"), &h), ("turn on the light".into(), None));
+        assert_eq!(with_room("turn on the light", None, &h), ("turn on the light".into(), None));
+        // With the room added, the guard keeps the model to that room.
+        let (t, _) = with_room("turn on the light", Some("Kitchen"), &h);
+        let porch = Intent { action: "turn_on".into(), entity_id: "switch.porch".into(), value: None, say: String::new() };
+        assert!(check(&porch, &t, &h).is_some_and(|o| !o.ok));
     }
 
     #[test]
