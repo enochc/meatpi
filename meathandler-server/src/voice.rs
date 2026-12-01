@@ -54,7 +54,8 @@ use crate::house::{self, CommandLog, Facts};
 
 /// Domains worth offering to the model. Everything else in Home Assistant
 /// (sensors, updates, persons...) only makes the prompt longer.
-const DOMAINS: [&str; 9] = ["light", "switch", "fan", "cover", "lock", "climate", "media_player", "scene", "script"];
+const DOMAINS: [&str; 10] =
+    ["light", "switch", "fan", "cover", "lock", "climate", "media_player", "scene", "script", "automation"];
 /// How often to retry loading the device list while Home Assistant isn't answering.
 const ENTITY_RETRY: Duration = Duration::from_secs(30);
 /// How often it checks llama-server is up. Restarting llama-server takes at
@@ -138,10 +139,11 @@ pub fn router(voice: Voice) -> Router {
         .route("/api/voice", post(handle))
         .route("/api/voice/refresh", post(refresh))
         .route("/api/voice/facts", get(get_facts).put(put_facts))
+        .merge(crate::automations::routes())
         .with_state(voice)
 }
 
-fn authorized(v: &Voice, headers: &HeaderMap) -> bool {
+pub(crate) fn authorized(v: &Voice, headers: &HeaderMap) -> bool {
     headers
         .get("authorization")
         .and_then(|h| h.to_str().ok())
@@ -320,7 +322,7 @@ impl Voice {
 
     /// Reload the devices from Home Assistant. An empty answer doesn't replace
     /// a good list (Home Assistant still starting up, or a bad token).
-    fn refresh_entities(&self) -> anyhow::Result<EntityDiff> {
+    pub(crate) fn refresh_entities(&self) -> anyhow::Result<EntityDiff> {
         let fresh = self.fetch_entities()?;
         let mut cur = self.entities.lock().unwrap_or_else(|p| p.into_inner());
         let diff = diff_entities(&cur, &fresh);
@@ -339,6 +341,26 @@ impl Voice {
             .into_string()?;
         let states: Value = serde_json::from_str(&states)?;
         Ok(parse_states(&states))
+    }
+
+    /// Any Home Assistant REST call: (status, body). Unlike call_service, an
+    /// error status is returned, not an Err, so callers can explain it.
+    pub(crate) fn ha(&self, method: &str, path: &str, body: Option<&Value>) -> anyhow::Result<(u16, String)> {
+        let (Some(url), Some(token)) = (&self.ha_url, &self.ha_token) else {
+            anyhow::bail!("Home Assistant is not configured (MH_HA_URL, MH_HA_TOKEN)")
+        };
+        let req = ureq::request(method, &format!("{url}{path}"))
+            .timeout(Duration::from_secs(15))
+            .set("Authorization", &format!("Bearer {token}"));
+        let res = match body {
+            Some(b) => req.set("Content-Type", "application/json").send_string(&b.to_string()),
+            None => req.call(),
+        };
+        match res {
+            Ok(r) => Ok((r.status(), r.into_string()?)),
+            Err(ureq::Error::Status(code, r)) => Ok((code, r.into_string().unwrap_or_default())),
+            Err(e) => Err(e.into()),
+        }
     }
 
     fn call_service(&self, domain: &str, service: &str, data: &Value) -> anyhow::Result<()> {
@@ -402,6 +424,7 @@ pub fn service_for(i: &Intent, entities: &[Entity]) -> Option<(String, &'static 
             ("media_player", "volume_set", json!({ "entity_id": id, "volume_level": level }))
         }
         ("turn_on", "scene") | ("turn_on", "script") => (d, "turn_on", json!({ "entity_id": id })),
+        ("trigger", "automation") => ("automation", "trigger", json!({ "entity_id": id })),
         ("turn_on", _) => ("homeassistant", "turn_on", json!({ "entity_id": id })),
         ("turn_off", _) => ("homeassistant", "turn_off", json!({ "entity_id": id })),
         ("toggle", _) => ("homeassistant", "toggle", json!({ "entity_id": id })),
@@ -418,6 +441,7 @@ fn confirmation(i: &Intent, name: &str) -> String {
         "turn_on" => format!("Turning on {name}."),
         "turn_off" => format!("Turning off {name}."),
         "toggle" => format!("Toggling {name}."),
+        "trigger" => format!("Running {name}."),
         "set_brightness" => format!("Setting {name} to {v} percent."),
         "set_temperature" => format!("Setting {name} to {v} degrees."),
         "set_volume" => format!("Setting {name} volume to {v}."),
@@ -523,7 +547,13 @@ pub fn match_phrase(text: &str, entities: &[Entity]) -> Option<Intent> {
     // lights" over "kitchen"). A tie between two different devices is unclear.
     let mut best: Option<(&Entity, usize)> = None;
     let mut tie = false;
-    for e in entities.iter().filter(|e| matches!(e.domain(), "light" | "switch" | "fan")) {
+    // Automations only when the sentence says so: "turn off the arriving
+    // home automation", never "turn off arriving home" by accident.
+    let automations = t.contains(" automation") || t.contains(" routine");
+    for e in entities
+        .iter()
+        .filter(|e| matches!(e.domain(), "light" | "switch" | "fan") || (automations && e.domain() == "automation"))
+    {
         let n = normalize(&e.name);
         if n.trim().is_empty() || !t.contains(&n) {
             continue;
@@ -661,6 +691,11 @@ pub fn plausible(i: &Intent, text: &str, entities: &[Entity]) -> bool {
         "climate" => &["temp", "warm", "cool", "cold", "hot", "heat", "degree", "thermostat", "air", "chilly", "freezing"],
         "lock" => &["lock", "door", "deadbolt"],
         "cover" => &["open", "close", "shut", "garage", "shade", "blind", "curtain", "door"],
+        // Only when asked for by that word: "I'm home" must not run "Arriving home".
+        "automation" => {
+            let t = normalize(text);
+            return t.contains(" automation") || t.contains(" routine");
+        }
         _ => return true,
     };
     let t = normalize(text);
@@ -694,6 +729,7 @@ fn actions_for(domain: &str) -> &'static [&'static str] {
         "climate" => &["set_temperature ", "turn_on", "turn_off"],
         "media_player" => &["turn_on", "turn_off", "set_volume "],
         "scene" | "script" => &["turn_on"],
+        "automation" => &["turn_on", "turn_off", "trigger"],
         _ => &[],
     }
 }
@@ -1087,6 +1123,21 @@ mod tests {
         assert!(!m[0]["content"].as_str().unwrap().contains("It is now"));
         let m = messages(&house(), facts, "turn on the kitchen lights");
         assert_eq!(m.last().unwrap()["content"], "turn on the kitchen lights");
+    }
+
+    #[test]
+    fn automations_only_when_the_word_is_said() {
+        let mut h = house();
+        h.push(Entity { id: "automation.arriving_home".into(), name: "Arriving home".into() });
+        let i = match_phrase("turn off the arriving home automation", &h).unwrap();
+        assert_eq!((i.action.as_str(), i.entity_id.as_str()), ("turn_off", "automation.arriving_home"));
+        assert!(match_phrase("turn off arriving home", &h).is_none());
+        let run = Intent { action: "trigger".into(), entity_id: "automation.arriving_home".into(), value: None, say: String::new() };
+        assert!(plausible(&run, "run the arriving home routine", &h));
+        assert!(!plausible(&run, "I'm home", &h));
+        let (d, s, _) = service_for(&run, &h).unwrap();
+        assert_eq!((d.as_str(), s), ("automation", "trigger"));
+        assert!(grammar(&h, false).contains("\"trigger\""));
     }
 
     #[test]

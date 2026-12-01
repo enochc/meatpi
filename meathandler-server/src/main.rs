@@ -48,6 +48,7 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use tracing_subscriber::EnvFilter;
 
+mod automations;
 mod battery_mqtt;
 mod charge_watch;
 mod ha_proxy;
