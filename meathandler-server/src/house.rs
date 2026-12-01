@@ -327,6 +327,245 @@ impl CommandLog {
     }
 }
 
+// ---------- Sun ----------
+//
+// The model doesn't know where the house is, so on Dec 1, 2026 it said
+// sunset was "about 6:45" in Provo (it's just after 5). Home Assistant's
+// sun.sun knows, from the home location: next_setting, next_rising, and
+// whether the sun is above_horizon or below_horizon.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SunQuestion {
+    Sunset,
+    Sunrise,
+    IsDark,
+    IsLight,
+}
+
+pub fn sun_question(text: &str) -> Option<SunQuestion> {
+    let w = words(text);
+    let has = |phrases: &[&str]| phrases.iter().any(|p| w.contains(p));
+    if has(&[" is it dark ", " is it night ", " is the sun down ", " has the sun set ", " is it nighttime "]) {
+        return Some(SunQuestion::IsDark);
+    }
+    if has(&[" is it light ", " is the sun up ", " is the sun out ", " is it daytime ", " has the sun come up ", " is it daylight "]) {
+        return Some(SunQuestion::IsLight);
+    }
+    if has(&[" sunset ", " sun set ", " sun go down ", " sun goes down ", " sundown ", " get dark ", " gets dark ", " dusk "]) {
+        return Some(SunQuestion::Sunset);
+    }
+    if has(&[" sunrise ", " sun rise ", " sun come up ", " sun comes up ", " sunup ", " dawn ", " get light ", " gets light "]) {
+        return Some(SunQuestion::Sunrise);
+    }
+    None
+}
+
+/// The answer from sun.sun's state, in [now]'s time zone. None if the state
+/// doesn't have what's needed.
+pub fn sun_answer<Tz: chrono::TimeZone>(q: SunQuestion, state: &Value, now: &chrono::DateTime<Tz>) -> Option<String>
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let at = |key: &str| -> Option<chrono::DateTime<Tz>> {
+        let s = state.pointer(&format!("/attributes/{key}"))?.as_str()?;
+        Some(chrono::DateTime::parse_from_rfc3339(s).ok()?.with_timezone(&now.timezone()))
+    };
+    let when = |t: &chrono::DateTime<Tz>| {
+        let time = t.format("%-I:%M %p").to_string();
+        let days = (t.date_naive() - now.date_naive()).num_days();
+        match days {
+            0 => format!("at {time}"),
+            1 => format!("tomorrow at {time}"),
+            _ => format!("on {} at {time}", t.format("%A")),
+        }
+    };
+    let up = match state.get("state")?.as_str()? {
+        "above_horizon" => true,
+        "below_horizon" => false,
+        _ => return None,
+    };
+    let set = at("next_setting")?;
+    let rise = at("next_rising")?;
+    Some(match q {
+        SunQuestion::Sunset if up => format!("Sunset is {}.", when(&set)),
+        SunQuestion::Sunset => format!("The sun has set. The next sunset is {}.", when(&set)),
+        SunQuestion::Sunrise if up => format!("The sun is up. The next sunrise is {}.", when(&rise)),
+        SunQuestion::Sunrise => format!("Sunrise is {}.", when(&rise)),
+        SunQuestion::IsDark if up => format!("No, the sun is up until {}.", set.format("%-I:%M %p")),
+        SunQuestion::IsDark => format!("Yes, the sun is down. It rises {}.", when(&rise)),
+        SunQuestion::IsLight if up => format!("Yes, the sun is up until {}.", set.format("%-I:%M %p")),
+        SunQuestion::IsLight => format!("No, the sun is down. It rises {}.", when(&rise)),
+    })
+}
+
+// ---------- What the model may answer ----------
+//
+// The 1.5B model gets arithmetic, conversions and the house facts right, and
+// makes up anything else it doesn't know (the 2026 World Cup, sunset, days to
+// Christmas). So a spoken answer from the model is only used when the answer
+// rules allow it; otherwise the reply is "I don't know".
+//
+// The rules live in a JSON file (MH_ANSWER_RULES), written with the defaults
+// on first start and re-read whenever it changes, so the gate can be adjusted
+// without a rebuild. Every reply logs which rule decided it ("gate").
+
+const NUMBER_WORDS: [&str; 28] = [
+    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve",
+    "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty", "thirty", "forty",
+    "fifty", "hundred", "thousand", "million", "half",
+];
+const MATH_WORDS: [&str; 16] = [
+    "plus", "minus", "times", "multiplied", "divided", "percent", "squared", "cubed", "square root", "add", "subtract",
+    "sum", "average", "tip", "double", "triple",
+];
+const UNITS: [&str; 34] = [
+    "inch", "inches", "foot", "feet", "yard", "yards", "mile", "miles", "meter", "meters", "kilometer", "kilometers",
+    "centimeter", "centimeters", "cup", "cups", "tablespoon", "tablespoons", "teaspoon", "teaspoons", "ounce", "ounces",
+    "pound", "pounds", "gram", "grams", "kilogram", "kilograms", "liter", "liters", "gallon", "gallons", "celsius",
+    "fahrenheit",
+];
+const SMALL_TALK: [&str; 16] = [
+    "hello", "hi", "hey", "good morning", "good night", "good evening", "good afternoon", "thank you", "thanks",
+    "how are you", "who are you", "what can you do", "tell me a joke", "a joke", "goodbye", "what s your name",
+];
+
+/// Which of the model's spoken answers to trust. Missing keys take the defaults.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct AnswerRules {
+    #[serde(rename = "_about")]
+    pub about: String,
+    /// Trust every answer, as before the gate existed.
+    pub general: bool,
+    /// Categories the model may answer: "math", "units", "facts", "small_talk".
+    pub allow: Vec<String>,
+    /// Extra phrases that let the model answer, e.g. "capital of".
+    pub allow_phrases: Vec<String>,
+    /// Phrases that never get the model's answer; checked first.
+    pub deny_phrases: Vec<String>,
+    /// What to say instead.
+    pub dont_know: String,
+}
+
+impl Default for AnswerRules {
+    fn default() -> Self {
+        Self {
+            about: "Which of the LLM's spoken answers MeatHandler uses (voice commands). Saved changes apply to \
+                    the next command. general: trust every answer. allow: categories (math, units, facts, \
+                    small_talk). allow_phrases / deny_phrases: words or phrases; deny wins. The voice log's \
+                    \"gate\" field says which rule decided each reply."
+                .into(),
+            general: false,
+            allow: ["math", "units", "facts", "small_talk"].map(String::from).to_vec(),
+            allow_phrases: Vec::new(),
+            // Date arithmetic: it said 23 days from Dec 1 to Christmas.
+            deny_phrases: ["until", "till", "since", "ago", "from now"].map(String::from).to_vec(),
+            dont_know: "Sorry, I don't know that one.".into(),
+        }
+    }
+}
+
+impl AnswerRules {
+    /// Whether to use the model's answer to [text], and the rule that decided.
+    pub fn decide(&self, text: &str, facts: &str) -> (bool, String) {
+        let w = words(text);
+        let phrase = |p: &str| {
+            let p = words(p);
+            !p.trim().is_empty() && w.contains(&p)
+        };
+        if let Some(p) = self.deny_phrases.iter().find(|p| phrase(p)) {
+            return (false, format!("deny: {p}"));
+        }
+        if self.general {
+            return (true, "general".into());
+        }
+        if let Some(p) = self.allow_phrases.iter().find(|p| phrase(p)) {
+            return (true, format!("allow: {p}"));
+        }
+        let on = |c: &str| self.allow.iter().any(|a| a == c);
+        let has_word = |list: &[&str]| list.iter().any(|x| w.contains(&format!(" {x} ")));
+        if on("small_talk") && has_word(&SMALL_TALK) {
+            return (true, "small_talk".into());
+        }
+        let numbers = text.chars().any(|c| c.is_ascii_digit()) || has_word(&NUMBER_WORDS);
+        let math = has_word(&MATH_WORDS)
+            || text.contains(['+', '*', '/', '%', '='])
+            || w.split_whitespace().any(|x| x == "x")
+            || text.contains(" - ");
+        if on("math") && numbers && math {
+            return (true, "math".into());
+        }
+        if on("units") && has_word(&UNITS) && [" how many ", " how much ", " convert ", " in "].iter().any(|p| w.contains(p)) {
+            return (true, "units".into());
+        }
+        if on("facts") && about_a_fact(&w, facts) {
+            return (true, "facts".into());
+        }
+        (false, "no rule".into())
+    }
+}
+
+/// A question about something in the house facts: shares a real word with one.
+fn about_a_fact(w: &str, facts: &str) -> bool {
+    const ASKING: [&str; 14] =
+        ["what", "whats", "when", "where", "which", "does", "have", "there", "your", "know", "tell", "please", "time", "today"];
+    let content: Vec<&str> = w.split_whitespace().filter(|x| x.len() >= 4 && !STOP.contains(x) && !ASKING.contains(x)).collect();
+    fact_lines(facts).any(|f| {
+        let fw = words(f);
+        content.iter().any(|c| {
+            fw.contains(&format!(" {c} "))
+                || fw.contains(&format!(" {c}s "))
+                || (c.ends_with('s') && fw.contains(&format!(" {} ", &c[..c.len() - 1])))
+        })
+    })
+}
+
+/// The answer rules file, re-read when it changes. Written with the defaults
+/// if it doesn't exist, so there's a file to edit. A file that doesn't parse
+/// is reported in the log and the last good rules stay in force.
+pub struct AnswerRulesFile {
+    path: PathBuf,
+    cache: Mutex<(AnswerRules, Option<SystemTime>)>,
+}
+
+impl AnswerRulesFile {
+    pub fn open(path: PathBuf) -> Self {
+        if !path.exists() {
+            match serde_json::to_string_pretty(&AnswerRules::default()) {
+                Ok(text) => {
+                    if let Err(e) = fs::write(&path, text + "\n") {
+                        tracing::warn!(path = %path.display(), "voice: couldn't write default answer rules: {e}");
+                    }
+                }
+                Err(e) => tracing::warn!("voice: answer rules: {e}"),
+            }
+        }
+        let f = Self { path, cache: Mutex::new((AnswerRules::default(), None)) };
+        let r = f.get();
+        tracing::info!(path = %f.path.display(), general = r.general, allow = ?r.allow, "voice: answer rules loaded");
+        f
+    }
+
+    pub fn get(&self) -> AnswerRules {
+        let mtime = fs::metadata(&self.path).and_then(|m| m.modified()).ok();
+        let mut c = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        if mtime != c.1 {
+            c.1 = mtime;
+            match fs::read_to_string(&self.path).map(|t| serde_json::from_str::<AnswerRules>(&t)) {
+                Ok(Ok(r)) => {
+                    if c.0 != r {
+                        tracing::info!(general = r.general, allow = ?r.allow, "voice: answer rules changed");
+                    }
+                    c.0 = r;
+                }
+                Ok(Err(e)) => tracing::warn!(path = %self.path.display(), "voice: answer rules don't parse, keeping the last good ones: {e}"),
+                Err(_) => c.0 = AnswerRules::default(),
+            }
+        }
+        c.0.clone()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -334,6 +573,98 @@ mod tests {
 
     fn at() -> NaiveDateTime {
         NaiveDate::from_ymd_opt(2026, 12, 1).unwrap().and_hms_opt(15, 42, 0).unwrap()
+    }
+
+    #[test]
+    fn sun_questions_are_recognized() {
+        use SunQuestion::*;
+        assert_eq!(sun_question("What time is sunset?"), Some(Sunset));
+        assert_eq!(sun_question("when does the sun go down"), Some(Sunset));
+        assert_eq!(sun_question("when will it get dark"), Some(Sunset));
+        assert_eq!(sun_question("what time does the sun come up tomorrow"), Some(Sunrise));
+        assert_eq!(sun_question("is it dark yet"), Some(IsDark));
+        assert_eq!(sun_question("is the sun up"), Some(IsLight));
+        assert_eq!(sun_question("turn on the porch light"), None);
+        assert_eq!(sun_question("what's the weather"), None);
+    }
+
+    #[test]
+    fn sun_answers_come_from_home_assistant_in_local_time() {
+        use chrono::{FixedOffset, TimeZone};
+        let mst = FixedOffset::west_opt(7 * 3600).unwrap();
+        // Dec 1 in Provo: sets 5:02 PM MST (00:02 UTC Dec 2), rises 7:31 AM.
+        let day = serde_json::json!({ "state": "above_horizon", "attributes": {
+            "next_setting": "2026-12-02T00:02:11+00:00", "next_rising": "2026-12-02T14:31:40+00:00" } });
+        let afternoon = mst.with_ymd_and_hms(2026, 12, 1, 15, 0, 0).unwrap();
+        assert_eq!(sun_answer(SunQuestion::Sunset, &day, &afternoon).unwrap(), "Sunset is at 5:02 PM.");
+        assert_eq!(sun_answer(SunQuestion::IsDark, &day, &afternoon).unwrap(), "No, the sun is up until 5:02 PM.");
+        assert_eq!(sun_answer(SunQuestion::Sunrise, &day, &afternoon).unwrap(), "The sun is up. The next sunrise is tomorrow at 7:31 AM.");
+        let night = serde_json::json!({ "state": "below_horizon", "attributes": {
+            "next_setting": "2026-12-03T00:02:30+00:00", "next_rising": "2026-12-02T14:31:40+00:00" } });
+        let evening = mst.with_ymd_and_hms(2026, 12, 1, 20, 0, 0).unwrap();
+        assert_eq!(sun_answer(SunQuestion::Sunrise, &night, &evening).unwrap(), "Sunrise is tomorrow at 7:31 AM.");
+        assert_eq!(sun_answer(SunQuestion::Sunset, &night, &evening).unwrap(), "The sun has set. The next sunset is tomorrow at 5:02 PM.");
+        assert_eq!(sun_answer(SunQuestion::IsDark, &night, &evening).unwrap(), "Yes, the sun is down. It rises tomorrow at 7:31 AM.");
+        assert!(sun_answer(SunQuestion::Sunset, &serde_json::json!({"state": "unavailable"}), &evening).is_none());
+    }
+
+    #[test]
+    fn the_model_only_answers_what_it_knows() {
+        let r = AnswerRules::default();
+        let facts = "Trash day is Tuesday\nThe guest Wi-Fi password is on the fridge";
+        for (q, why) in [("what's 17 times 23", "math"), ("what is 15% of 80", "math"), ("what's two plus two", "math"),
+            ("how many cups in a gallon", "units"), ("convert 30 celsius to fahrenheit", "units"),
+            ("when is trash day", "facts"), ("what's the guest wifi password", "facts"), ("good morning", "small_talk"),
+            ("tell me a joke", "small_talk")] {
+            assert_eq!(r.decide(q, facts), (true, why.to_string()), "{q}");
+        }
+        for q in ["what time is sunset", "who won the world cup", "what's the capital of France", "what's the weather like"] {
+            assert_eq!(r.decide(q, facts), (false, "no rule".to_string()), "{q}");
+        }
+        assert_eq!(r.decide("how many days until Christmas", facts), (false, "deny: until".to_string()));
+    }
+
+    #[test]
+    fn answer_rules_can_be_adjusted() {
+        let facts = "Trash day is Tuesday";
+        let mut r = AnswerRules { allow_phrases: vec!["capital of".into()], ..Default::default() };
+        assert_eq!(r.decide("what's the capital of France", facts), (true, "allow: capital of".to_string()));
+        r.allow.retain(|c| c != "facts");
+        assert!(!r.decide("when is trash day", facts).0);
+        r.deny_phrases.push("joke".into());
+        assert_eq!(r.decide("tell me a joke", facts), (false, "deny: joke".to_string()));
+        r.general = true;
+        assert!(r.decide("who won the world cup", facts).0);
+        // Deny still wins over general.
+        assert!(!r.decide("how many days until Christmas", facts).0);
+    }
+
+    #[test]
+    fn the_answer_rules_file_is_created_reloaded_and_survives_typos() {
+        let dir = std::env::temp_dir().join(format!("mh-rules-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("answer-rules.json");
+        let _ = fs::remove_file(&path);
+        let f = AnswerRulesFile::open(path.clone());
+        assert!(path.exists());
+        assert_eq!(f.get(), AnswerRules::default());
+        // Only the keys you change need to be there.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&path, r#"{"general": true}"#).unwrap();
+        bump(&path);
+        assert!(f.get().general);
+        assert_eq!(f.get().allow, AnswerRules::default().allow);
+        // A broken edit keeps the last good rules.
+        fs::write(&path, r#"{"general": tru"#).unwrap();
+        bump(&path);
+        assert!(f.get().general);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Some file systems keep whole-second mtimes; make sure a rewrite shows.
+    fn bump(path: &std::path::Path) {
+        let t = SystemTime::now() + std::time::Duration::from_secs(fs::read_dir(path.parent().unwrap()).unwrap().count() as u64 + 2);
+        fs::File::options().write(true).open(path).unwrap().set_modified(t).unwrap();
     }
 
     #[test]

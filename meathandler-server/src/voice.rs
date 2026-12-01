@@ -3,12 +3,22 @@
 //!
 //! The phone does speech-to-text and sends words, not audio. Then:
 //!
-//! 1. A phrase matcher handles "turn on/off <device name>" by itself, so the
+//! 1. Memory ("remember that ..."), clock and sun questions are answered
+//!    directly (house.rs; sunset and sunrise come from Home Assistant's sun.sun).
+//! 2. A phrase matcher handles "turn on/off <device name>" by itself, so the
 //!    common commands never wait on the LLM.
-//! 2. Anything else goes to llama-server on the EVK (`MH_LLM_URL`), which is
+//! 3. Home Assistant's own Assist (its built-in sentence matcher, never an AI
+//!    agent) gets the next try: device commands and questions about the house
+//!    ("is the porch light on", "what's the weather"). It either understands
+//!    a sentence or says it can't, so it never makes things up.
+//! 4. Anything else goes to llama-server on the EVK (`MH_LLM_URL`), which is
 //!    held to a grammar listing the real Home Assistant entities and the
-//!    actions each one supports, so the model cannot invent a device.
-//! 3. The action becomes a Home Assistant service call (`MH_HA_URL`,
+//!    actions each one supports, so the model cannot invent a device. Its
+//!    spoken answers are only used where the answer rules allow (math, unit
+//!    conversions, the house facts and small talk by default); other
+//!    questions get "I don't know" rather than a guess. The rules are a JSON
+//!    file (`MH_ANSWER_RULES`) that can be edited while running.
+//! 5. The action becomes a Home Assistant service call (`MH_HA_URL`,
 //!    `MH_HA_TOKEN`).
 //!
 //! The reply is JSON with a short `say` line for the phone to speak, and
@@ -50,7 +60,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::house::{self, CommandLog, Facts};
+use crate::house::{self, AnswerRulesFile, CommandLog, Facts};
 
 /// Domains worth offering to the model. Everything else in Home Assistant
 /// (sensors, updates, persons...) only makes the prompt longer.
@@ -75,6 +85,10 @@ pub struct Voice {
     warmed: Mutex<Option<(u64, u64)>>,
     facts: Facts,
     log: CommandLog,
+    /** Try Home Assistant's Assist before the model (MH_HA_ASSIST, on unless "0"). */
+    assist: bool,
+    /** Which of the model's spoken answers to use (MH_ANSWER_RULES, see house.rs). */
+    rules: AnswerRulesFile,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -122,6 +136,10 @@ impl Voice {
             warmed: Mutex::new(None),
             facts: Facts::open(std::env::var("MH_FACTS_FILE").unwrap_or_else(|_| "house-facts.md".into()).into()),
             log: CommandLog::open(std::env::var("MH_VOICE_LOG").unwrap_or_else(|_| "voice-log.jsonl".into()).into()),
+            assist: std::env::var("MH_HA_ASSIST").map_or(true, |v| v.trim() != "0"),
+            rules: AnswerRulesFile::open(
+                std::env::var("MH_ANSWER_RULES").unwrap_or_else(|_| "answer-rules.json".into()).into(),
+            ),
         })
     }
 }
@@ -263,6 +281,20 @@ fn run_inner(v: &Voice, heard: &str, room: Option<&str>) -> Value {
     if let Some(say) = house::clock_answer(heard, house::now()) {
         return direct_reply(heard, "clock", true, say, started);
     }
+    if let Some(q) = house::sun_question(heard) {
+        // Never the model's guess: it doesn't know where the house is.
+        let (ok, say) = match v.sun_state() {
+            Ok(state) => match house::sun_answer(q, &state, &chrono::Local::now()) {
+                Some(say) => (true, say),
+                None => (false, "Home Assistant doesn't have the sun times.".to_string()),
+            },
+            Err(e) => {
+                tracing::warn!("voice: sun.sun: {e:#}");
+                (false, "I can't reach Home Assistant for the sun times right now.".to_string())
+            }
+        };
+        return direct_reply(heard, "sun", ok, say, started);
+    }
     let entities = v.entities();
     let facts = v.facts.text();
     // The phrase matcher only ever sees what was said: it matches whole
@@ -270,7 +302,28 @@ fn run_inner(v: &Voice, heard: &str, room: Option<&str>) -> Value {
     // "Office" for "turn on the lamp". The model and the guards get the room.
     let (text, room_used) = with_room(heard, room, &entities);
     let text = text.as_str();
-    let (intent, source) = match match_phrase(heard, &entities) {
+    let matched = match_phrase(heard, &entities);
+    if matched.is_none() {
+        if let Some(a) = v.ask_assist(text) {
+            tracing::info!(text, kind = %a.kind, "voice: Home Assistant Assist handled it");
+            return json!({
+                "heard": heard, "room": room_used, "ok": a.ok, "say": a.say, "can_refresh": false,
+                "source": "assist", "action": a.kind, "entity_id": "", "value": null,
+                "ms": started.elapsed().as_millis() as u64,
+            });
+        }
+        // A question the model can't be trusted with: don't spend 4 s on a guess.
+        if is_question(text) {
+            let rules = v.rules.get();
+            let (allowed, why) = rules.decide(heard, &facts);
+            if !allowed {
+                let mut out = direct_reply(heard, "policy", true, rules.dont_know, started);
+                out["gate"] = json!(why);
+                return out;
+            }
+        }
+    }
+    let (intent, source) = match matched {
         Some(i) => (Ok(i), "matcher"),
         None => (ask_llm(v, text, &entities, &facts), "llm"),
     };
@@ -287,6 +340,22 @@ fn run_inner(v: &Voice, heard: &str, room: Option<&str>) -> Value {
         // That request read the current prompt, so the cache is warm now.
         v.mark_warm(&entities, &facts);
     }
+    let mut intent = intent;
+    let mut gate = Value::Null;
+    if intent.action == "answer" {
+        let rules = v.rules.get();
+        let (allowed, why) = rules.decide(heard, &facts);
+        if !allowed {
+            tracing::info!(text, said = %intent.say, gate = %why, "voice: dropped the model's answer");
+            intent.say = if is_question(text) {
+                rules.dont_know
+            } else {
+                // A command it couldn't map to a device.
+                "Sorry, I couldn't match that to a device.".into()
+            };
+        }
+        gate = json!(why);
+    }
     let out = carry_out(v, &intent, text, &entities);
     tracing::info!(text, source, action = %intent.action, entity = %intent.entity_id, ok = out.ok, think_ms, "voice");
     json!({
@@ -299,6 +368,7 @@ fn run_inner(v: &Voice, heard: &str, room: Option<&str>) -> Value {
         "action": intent.action,
         "entity_id": intent.entity_id,
         "value": intent.value,
+        "gate": gate,
         "ms": started.elapsed().as_millis() as u64,
     })
 }
@@ -363,6 +433,35 @@ impl Voice {
         }
     }
 
+    /// Home Assistant's sun.sun state.
+    fn sun_state(&self) -> anyhow::Result<Value> {
+        let (status, body) = self.ha("GET", "/api/states/sun.sun", None)?;
+        if status != 200 {
+            anyhow::bail!("Home Assistant said {status}");
+        }
+        Ok(serde_json::from_str(&body)?)
+    }
+
+    /// Hand the sentence to Home Assistant's built-in Assist. None when it's
+    /// off, unreachable, or didn't understand (then the model tries).
+    fn ask_assist(&self, text: &str) -> Option<AssistReply> {
+        if !self.assist || self.ha_token.is_none() {
+            return None;
+        }
+        let body = json!({ "text": text, "language": "en", "agent_id": "conversation.home_assistant" });
+        match self.ha("POST", "/api/conversation/process", Some(&body)) {
+            Ok((200, reply)) => parse_assist(&reply),
+            Ok((status, reply)) => {
+                tracing::warn!(status, "voice: Assist refused: {}", reply.chars().take(200).collect::<String>());
+                None
+            }
+            Err(e) => {
+                tracing::warn!("voice: Assist unreachable: {e:#}");
+                None
+            }
+        }
+    }
+
     fn call_service(&self, domain: &str, service: &str, data: &Value) -> anyhow::Result<()> {
         let (Some(url), Some(token)) = (&self.ha_url, &self.ha_token) else {
             anyhow::bail!("Home Assistant is not configured")
@@ -374,6 +473,27 @@ impl Voice {
             .send_string(&data.to_string())?;
         Ok(())
     }
+}
+
+/// What Home Assistant's Assist did with a sentence.
+#[derive(Debug, PartialEq)]
+pub struct AssistReply {
+    pub ok: bool,
+    pub say: String,
+    /// action_done, query_answer or partial_action_done.
+    pub kind: String,
+}
+
+/// Assist's answer, or None for an error (didn't understand, no such device),
+/// which leaves the sentence to the model.
+pub fn parse_assist(body: &str) -> Option<AssistReply> {
+    let v: Value = serde_json::from_str(body).ok()?;
+    let kind = v.pointer("/response/response_type")?.as_str()?;
+    if !matches!(kind, "action_done" | "query_answer" | "partial_action_done") {
+        return None;
+    }
+    let say = v.pointer("/response/speech/plain/speech").and_then(Value::as_str).unwrap_or("Done.").trim().to_string();
+    Some(AssistReply { ok: kind != "partial_action_done", say, kind: kind.to_string() })
 }
 
 pub fn parse_states(states: &Value) -> Vec<Entity> {
@@ -1138,6 +1258,22 @@ mod tests {
         let (d, s, _) = service_for(&run, &h).unwrap();
         assert_eq!((d.as_str(), s), ("automation", "trigger"));
         assert!(grammar(&h, false).contains("\"trigger\""));
+    }
+
+    #[test]
+    fn assist_answers_are_used_and_errors_fall_through() {
+        let done = r#"{"response":{"speech":{"plain":{"speech":"Turned on the light","extra_data":null}},"card":{},
+            "language":"en","response_type":"action_done","data":{"success":[],"failed":[]}},"conversation_id":"x"}"#;
+        assert_eq!(
+            parse_assist(done),
+            Some(AssistReply { ok: true, say: "Turned on the light".into(), kind: "action_done".into() })
+        );
+        let query = r#"{"response":{"speech":{"plain":{"speech":"Porch light is on"}},"response_type":"query_answer","data":{}}}"#;
+        assert_eq!(parse_assist(query).unwrap().say, "Porch light is on");
+        let err = r#"{"response":{"speech":{"plain":{"speech":"Sorry, I couldn't understand that"}},"response_type":"error",
+            "data":{"code":"no_intent_match"}}}"#;
+        assert_eq!(parse_assist(err), None);
+        assert_eq!(parse_assist("not json"), None);
     }
 
     #[test]
