@@ -20,7 +20,18 @@ cargo test
 
 ## Install / update
 
+From the meatpi repo root, with Docker Desktop running:
+
 ```bash
+scripts/meathandler-deploy.sh              # test, build, copy, install, restart
+scripts/meathandler-deploy.sh --restart    # just restart it
+scripts/meathandler-deploy.sh --logs       # recent log
+```
+
+That does the steps below (`--help` for the other options):
+
+```bash
+cross build --release --target armv7-unknown-linux-gnueabihf
 scp target/armv7-unknown-linux-gnueabihf/release/meathandler-server deploy/* enoch@MeatHandler.local:meathandler-install/
 ssh -t enoch@MeatHandler.local 'cd ~/meathandler-install && sudo ./install.sh'
 ```
