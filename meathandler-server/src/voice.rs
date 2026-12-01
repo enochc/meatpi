@@ -20,6 +20,10 @@
 //! The device list is read from Home Assistant once at startup (retrying until
 //! it answers) and again only on a manual refresh.
 //!
+//! House facts, the clock and the command log are in house.rs: "remember
+//! that ..." and simple clock questions are handled before the model, facts go
+//! into the cached prompt, and every command is logged.
+//!
 //! A background thread keeps the LLM warm. On a cold start the EVK takes
 //! about 45 s to read the device list before it can answer, so the thread
 //! sends one throwaway request whenever llama-server comes up (MeatHandler
@@ -40,11 +44,13 @@ use axum::{
     extract::State,
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get, post},
     Json, Router,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
+
+use crate::house::{self, CommandLog, Facts};
 
 /// Domains worth offering to the model. Everything else in Home Assistant
 /// (sensors, updates, persons...) only makes the prompt longer.
@@ -66,6 +72,8 @@ pub struct Voice {
     /// (prompt fingerprint, epoch) the LLM's cache currently holds. Held
     /// while warming, so two warm-ups never run at once.
     warmed: Mutex<Option<(u64, u64)>>,
+    facts: Facts,
+    log: CommandLog,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -111,6 +119,8 @@ impl Voice {
             entities: Mutex::new(Arc::new(Vec::new())),
             llm_epoch: AtomicU64::new(0),
             warmed: Mutex::new(None),
+            facts: Facts::open(std::env::var("MH_FACTS_FILE").unwrap_or_else(|_| "house-facts.md".into()).into()),
+            log: CommandLog::open(std::env::var("MH_VOICE_LOG").unwrap_or_else(|_| "voice-log.jsonl".into()).into()),
         })
     }
 }
@@ -127,6 +137,7 @@ pub fn router(voice: Voice) -> Router {
     Router::new()
         .route("/api/voice", post(handle))
         .route("/api/voice/refresh", post(refresh))
+        .route("/api/voice/facts", get(get_facts).put(put_facts))
         .with_state(voice)
 }
 
@@ -200,9 +211,58 @@ async fn refresh(State(v): State<Arc<Voice>>, headers: HeaderMap) -> Response {
     }
 }
 
+/// `GET /api/voice/facts`: the house facts file, for the app's editor.
+async fn get_facts(State(v): State<Arc<Voice>>, headers: HeaderMap) -> Response {
+    if !authorized(&v, &headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    Json(json!({ "facts": v.facts.text(), "max_chars": house::MAX_FACTS_CHARS })).into_response()
+}
+
+#[derive(Deserialize)]
+struct FactsRequest {
+    facts: String,
+}
+
+/// `PUT /api/voice/facts`: replace the house facts. The background thread
+/// notices the change and has the model read the new facts.
+async fn put_facts(State(v): State<Arc<Voice>>, headers: HeaderMap, Json(req): Json<FactsRequest>) -> Response {
+    if !authorized(&v, &headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    match v.facts.set(&req.facts) {
+        Ok(()) => Json(json!({ "ok": true, "facts": v.facts.text() })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response(),
+    }
+}
+
+/// Run a command and log what came of it.
 fn run(v: &Voice, heard: &str, room: Option<&str>) -> Value {
+    let out = run_inner(v, heard, room);
+    v.log.write(out.clone());
+    out
+}
+
+/// A reply that didn't need a device or the model (memory, clock).
+fn direct_reply(heard: &str, source: &str, ok: bool, say: String, started: Instant) -> Value {
+    json!({
+        "heard": heard, "room": null, "ok": ok, "say": say, "can_refresh": false,
+        "source": source, "action": "answer", "entity_id": "", "value": null,
+        "ms": started.elapsed().as_millis() as u64,
+    })
+}
+
+fn run_inner(v: &Voice, heard: &str, room: Option<&str>) -> Value {
     let started = Instant::now();
+    if let Some(cmd) = house::memory_command(heard) {
+        let (ok, say) = v.facts.handle(&cmd);
+        return direct_reply(heard, "memory", ok, say, started);
+    }
+    if let Some(say) = house::clock_answer(heard, house::now()) {
+        return direct_reply(heard, "clock", true, say, started);
+    }
     let entities = v.entities();
+    let facts = v.facts.text();
     // The phrase matcher only ever sees what was said: it matches whole
     // device names, and "in the office" would make it pick the light called
     // "Office" for "turn on the lamp". The model and the guards get the room.
@@ -210,7 +270,7 @@ fn run(v: &Voice, heard: &str, room: Option<&str>) -> Value {
     let text = text.as_str();
     let (intent, source) = match match_phrase(heard, &entities) {
         Some(i) => (Ok(i), "matcher"),
-        None => (ask_llm(v, text, &entities), "llm"),
+        None => (ask_llm(v, text, &entities, &facts), "llm"),
     };
     let think_ms = started.elapsed().as_millis() as u64;
     let intent = match intent {
@@ -223,7 +283,7 @@ fn run(v: &Voice, heard: &str, room: Option<&str>) -> Value {
     };
     if source == "llm" {
         // That request read the current prompt, so the cache is warm now.
-        v.mark_warm(&entities);
+        v.mark_warm(&entities, &facts);
     }
     let out = carry_out(v, &intent, text, &entities);
     tracing::info!(text, source, action = %intent.action, entity = %intent.entity_id, ok = out.ok, think_ms, "voice");
@@ -677,15 +737,25 @@ pub fn parse_line(line: &str) -> Option<Intent> {
     Some(Intent { action, entity_id, value, say: String::new() })
 }
 
-pub fn system_prompt(entities: &[Entity]) -> String {
+pub fn system_prompt(entities: &[Entity], facts: &str) -> String {
     let mut p = String::from(
         "You control a smart home. Reply with exactly one line.\n\
          For a device command: <entity_id> <action> [number]\n\
          For anything else (a question, a greeting, small talk, or no matching device): say: <one short sentence>\n\
          Numbers: brightness and volume 0-100, temperature in degrees F.\n\
-         The earlier example turns use made-up devices; only use the devices listed here.\n\
-         Devices:\n",
+         The earlier example turns use made-up devices; only use the devices listed here.\n",
     );
+    // Facts sit here, in the part llama-server caches: free per command.
+    let facts: Vec<&str> = house::fact_lines(facts).collect();
+    if !facts.is_empty() {
+        p.push_str("House facts (use them to answer questions):\n");
+        for f in facts {
+            p.push_str("- ");
+            p.push_str(f);
+            p.push('\n');
+        }
+    }
+    p.push_str("Devices:\n");
     if entities.is_empty() {
         p.push_str("(none available)\n");
     }
@@ -710,19 +780,26 @@ const EXAMPLES: [(&str, &str); 8] = [
     ("how are you", "say: Doing great, thanks for asking."),
 ];
 
-pub fn messages(entities: &[Entity], text: &str) -> Vec<Value> {
-    let mut m = vec![json!({ "role": "system", "content": system_prompt(entities) })];
+pub fn messages(entities: &[Entity], facts: &str, text: &str) -> Vec<Value> {
+    let mut m = vec![json!({ "role": "system", "content": system_prompt(entities, facts) })];
     for (user, reply) in EXAMPLES {
         m.push(json!({ "role": "user", "content": user }));
         m.push(json!({ "role": "assistant", "content": reply }));
     }
-    m.push(json!({ "role": "user", "content": text }));
+    // The time goes last, after everything llama-server caches, and only
+    // when the sentence is about time: it changes every minute.
+    let last = if house::needs_clock(text) {
+        format!("(It is now {}.) {text}", house::now_phrase(house::now()))
+    } else {
+        text.to_string()
+    };
+    m.push(json!({ "role": "user", "content": last }));
     m
 }
 
-fn llm_body(entities: &[Entity], text: &str, max_tokens: u32) -> Value {
+fn llm_body(entities: &[Entity], facts: &str, text: &str, max_tokens: u32) -> Value {
     json!({
-        "messages": messages(entities, text),
+        "messages": messages(entities, facts, text),
         "temperature": 0,
         "max_tokens": max_tokens,
         "cache_prompt": true,
@@ -730,10 +807,10 @@ fn llm_body(entities: &[Entity], text: &str, max_tokens: u32) -> Value {
     })
 }
 
-/// Identifies the prompt the LLM has to read: same devices, same prompt.
-pub fn fingerprint(entities: &[Entity]) -> u64 {
+/// Identifies the prompt the LLM has to read: same devices and facts, same prompt.
+pub fn fingerprint(entities: &[Entity], facts: &str) -> u64 {
     let mut h = DefaultHasher::new();
-    system_prompt(entities).hash(&mut h);
+    system_prompt(entities, facts).hash(&mut h);
     grammar(entities, false).hash(&mut h);
     h.finish()
 }
@@ -744,9 +821,9 @@ impl Voice {
     }
 
     /// Note that the LLM has read the prompt for `entities` (a real command just did).
-    fn mark_warm(&self, entities: &[Entity]) {
+    fn mark_warm(&self, entities: &[Entity], facts: &str) {
         if let Ok(mut w) = self.warmed.try_lock() {
-            *w = Some((fingerprint(entities), self.llm_epoch.load(Ordering::SeqCst)));
+            *w = Some((fingerprint(entities, facts), self.llm_epoch.load(Ordering::SeqCst)));
         }
     }
 
@@ -754,7 +831,9 @@ impl Voice {
     /// one-token request that reads it. Returns whether it had to warm.
     fn ensure_warm(&self) -> anyhow::Result<bool> {
         let entities = self.entities.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        let want = (fingerprint(&entities), self.llm_epoch.load(Ordering::SeqCst));
+        // Re-reads the facts file if it changed, so edits trigger a warm-up.
+        let facts = self.facts.text();
+        let want = (fingerprint(&entities, &facts), self.llm_epoch.load(Ordering::SeqCst));
         let mut warmed = self.warmed.lock().unwrap_or_else(|p| p.into_inner());
         if *warmed == Some(want) {
             return Ok(false);
@@ -765,7 +844,7 @@ impl Voice {
         ureq::post(&format!("{}/v1/chat/completions", self.llm_url))
             .timeout(Duration::from_secs(180))
             .set("Content-Type", "application/json")
-            .send_string(&llm_body(&entities, "turn on the lights", 1).to_string())?
+            .send_string(&llm_body(&entities, &facts, "turn on the lights", 1).to_string())?
             .into_string()?;
         *warmed = Some(want);
         tracing::info!(devices = entities.len(), secs = started.elapsed().as_secs(), "voice: LLM warmed");
@@ -805,8 +884,8 @@ fn keep_warm(v: &Voice) {
     }
 }
 
-fn ask_llm(v: &Voice, text: &str, entities: &[Entity]) -> anyhow::Result<Intent> {
-    let body = llm_body(entities, text, 48);
+fn ask_llm(v: &Voice, text: &str, entities: &[Entity], facts: &str) -> anyhow::Result<Intent> {
+    let body = llm_body(entities, facts, text, 48);
     // ureq is built without its json feature here, so (de)serialize by hand.
     let reply = ureq::post(&format!("{}/v1/chat/completions", v.llm_url))
         .timeout(Duration::from_secs(90))
@@ -879,8 +958,8 @@ mod tests {
         assert!(g.contains(r#"dev-light ::= ("light.kitchen" | "light.kitchen_island") " " ("turn_on" | "turn_off" | "toggle" | "set_brightness " num)"#), "{g}");
         assert!(g.contains(r#"dev-lock ::= ("lock.front_door") " " ("lock" | "unlock")"#), "{g}");
         assert!(g.starts_with("root ::= dev-climate | dev-light | dev-lock | dev-switch | ans\n"), "{g}");
-        assert!(system_prompt(&house()).contains("lock.front_door = Front Door"));
-        let m = messages(&house(), "hi");
+        assert!(system_prompt(&house(), "").contains("lock.front_door = Front Door"));
+        let m = messages(&house(), "", "hi");
         assert_eq!(m.len(), 2 + 2 * EXAMPLES.len());
         assert_eq!(m.last().unwrap()["content"], "hi");
     }
@@ -990,8 +1069,24 @@ mod tests {
         assert_eq!(d.added, ["Garage Lights"]);
         assert_eq!(d.removed, ["Porch Light"]);
         assert_eq!(d.count, 5);
-        assert_eq!(fingerprint(&old), fingerprint(&house()));
-        assert_ne!(fingerprint(&old), fingerprint(&new));
+        assert_eq!(fingerprint(&old, ""), fingerprint(&house(), ""));
+        assert_ne!(fingerprint(&old, ""), fingerprint(&new, ""));
+        // A new house fact changes it too, so the model re-reads.
+        assert_ne!(fingerprint(&old, ""), fingerprint(&old, "- Trash day is Tuesday."));
+    }
+
+    #[test]
+    fn facts_are_cached_and_the_clock_is_not() {
+        let facts = "# notes\n- Trash day is Tuesday.\nGuest wifi is HomeGuest";
+        let p = system_prompt(&house(), facts);
+        assert!(p.contains("House facts (use them to answer questions):\n- Trash day is Tuesday.\n- Guest wifi is HomeGuest\nDevices:"));
+        assert!(!system_prompt(&house(), "").contains("House facts"));
+        // The time is only in the last message, and only when it matters.
+        let m = messages(&house(), facts, "how many days until Christmas");
+        assert!(m.last().unwrap()["content"].as_str().unwrap().starts_with("(It is now "));
+        assert!(!m[0]["content"].as_str().unwrap().contains("It is now"));
+        let m = messages(&house(), facts, "turn on the kitchen lights");
+        assert_eq!(m.last().unwrap()["content"], "turn on the kitchen lights");
     }
 
     #[test]

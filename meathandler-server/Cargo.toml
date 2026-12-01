@@ -9,6 +9,7 @@ description = "Receives periodic telemetry POSTs from a WiCAN Pro and serves it 
 
 [dependencies]
 anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 axum = "0.7"
 base64 = "0.22"
 axum-server = { version = "0.7", features = ["tls-rustls-no-provider"] }

@@ -51,6 +51,7 @@ use tracing_subscriber::EnvFilter;
 mod battery_mqtt;
 mod charge_watch;
 mod ha_proxy;
+mod house;
 mod voice;
 
 const SCHEMA: &str = "

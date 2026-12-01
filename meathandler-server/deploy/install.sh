@@ -62,6 +62,13 @@ set_default MH_HISTORY_IDLE_SECS 600
 # on the EVK. Add MH_HA_TOKEN (a Home Assistant long-lived token) by hand.
 set_default MH_VOICE_TOKEN "$(openssl rand -hex 24)"
 set_default MH_LLM_URL http://10.43.1.211:8080
+# House facts the voice assistant remembers, and its command log. The log
+# rotates at MH_VOICE_LOG_MAX_MB per file, keeping MH_VOICE_LOG_KEEP old files
+# (default at most ~20 MB in all); MH_VOICE_LOG_MAX_MB=0 turns it off.
+set_default MH_FACTS_FILE /var/lib/meathandler/house-facts.md
+set_default MH_VOICE_LOG /var/lib/meathandler/voice-log.jsonl
+set_default MH_VOICE_LOG_MAX_MB 5
+set_default MH_VOICE_LOG_KEEP 3
 set_default MH_HTTP_ADDR 0.0.0.0:8080
 set_default MH_HTTPS_ADDR 0.0.0.0:8443
 set_default RUST_LOG info
