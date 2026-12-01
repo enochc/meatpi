@@ -3,8 +3,9 @@
 //!
 //! The phone does speech-to-text and sends words, not audio. Then:
 //!
-//! 1. Memory ("remember that ..."), clock and sun questions are answered
-//!    directly (house.rs; sunset and sunrise come from Home Assistant's sun.sun).
+//! 1. Memory ("remember that ..."), clock, sun and weather questions are
+//!    answered directly (house.rs, weather.rs; sunset, sunrise and the
+//!    forecast come from Home Assistant's sun.sun and weather entity).
 //! 2. A phrase matcher handles "turn on/off <device name>" by itself, so the
 //!    common commands never wait on the LLM.
 //! 3. Home Assistant's own Assist (its built-in sentence matcher, never an AI
@@ -61,6 +62,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::house::{self, AnswerRulesFile, CommandLog, Facts};
+use crate::weather;
 
 /// Domains worth offering to the model. Everything else in Home Assistant
 /// (sensors, updates, persons...) only makes the prompt longer.
@@ -295,6 +297,16 @@ fn run_inner(v: &Voice, heard: &str, room: Option<&str>) -> Value {
         };
         return direct_reply(heard, "sun", ok, say, started);
     }
+    if let Some(q) = weather::question(heard).filter(|_| !names_indoor_room(heard)) {
+        let (ok, say) = match v.weather_answer(q) {
+            Ok(say) => (true, say),
+            Err(e) => {
+                tracing::warn!("voice: weather: {e:#}");
+                (false, format!("I couldn't get the forecast from Home Assistant: {e}"))
+            }
+        };
+        return direct_reply(heard, "weather", ok, say, started);
+    }
     let entities = v.entities();
     let facts = v.facts.text();
     // The phrase matcher only ever sees what was said: it matches whole
@@ -440,6 +452,35 @@ impl Voice {
             anyhow::bail!("Home Assistant said {status}");
         }
         Ok(serde_json::from_str(&body)?)
+    }
+
+    /// Answer a weather question from Home Assistant's weather entity and
+    /// its forecast (weather.rs).
+    fn weather_answer(&self, q: weather::Question) -> anyhow::Result<String> {
+        let (status, body) = self.ha("GET", "/api/states", None)?;
+        anyhow::ensure!(status == 200, "Home Assistant said {status}");
+        let wanted = std::env::var("MH_WEATHER_ENTITY").ok().filter(|w| !w.trim().is_empty());
+        let Some(state) = weather::pick_entity(&serde_json::from_str(&body)?, wanted.as_deref()) else {
+            anyhow::bail!("there's no weather entity (add the Met.no integration)");
+        };
+        let id = state["entity_id"].as_str().unwrap_or_default().to_string();
+        let forecast = |kind: &str| -> Vec<Value> {
+            let req = json!({ "entity_id": id, "type": kind });
+            match self.ha("POST", "/api/services/weather/get_forecasts?return_response", Some(&req)) {
+                Ok((200, b)) => serde_json::from_str(&b).map(|r: Value| weather::forecast_list(&r, &id)).unwrap_or_default(),
+                Ok((s, b)) => {
+                    tracing::warn!(status = s, kind, "voice: get_forecasts: {}", b.chars().take(200).collect::<String>());
+                    Vec::new()
+                }
+                Err(e) => {
+                    tracing::warn!(kind, "voice: get_forecasts: {e:#}");
+                    Vec::new()
+                }
+            }
+        };
+        let daily = forecast("daily");
+        let hourly = if q.needs_hourly() { forecast("hourly") } else { Vec::new() };
+        Ok(weather::answer(q, &state, &daily, &hourly, &chrono::Local::now()))
     }
 
     /// Hand the sentence to Home Assistant's built-in Assist. None when it's
@@ -742,6 +783,15 @@ pub fn with_room(text: &str, room: Option<&str>, entities: &[Entity]) -> (String
     }
     let trimmed = text.trim().trim_end_matches(['.', '!', '?']);
     (format!("{trimmed} in the {}", room.trim().to_lowercase()), Some(room.trim().to_string()))
+}
+
+/// "How warm is the loft" is about the thermostat, not the weather. Outdoor
+/// places ("will it rain on the patio") still count as weather.
+fn names_indoor_room(text: &str) -> bool {
+    const OUTDOORS: [&str; 11] =
+        ["outside", "outdoor", "yard", "backyard", "frontyard", "garden", "patio", "deck", "driveway", "porch", "pool"];
+    let t = normalize(text);
+    ROOMS.iter().filter(|r| !OUTDOORS.contains(r)).any(|r| t.contains(&format!(" {r} ")) || t.contains(&format!(" {r}s ")))
 }
 
 /// Rooms and places people name when they mean a device there.

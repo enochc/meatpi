@@ -54,6 +54,7 @@ mod charge_watch;
 mod ha_proxy;
 mod house;
 mod voice;
+mod weather;
 
 const SCHEMA: &str = "
 PRAGMA journal_mode=WAL;
