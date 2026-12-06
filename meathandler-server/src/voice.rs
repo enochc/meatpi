@@ -91,6 +91,8 @@ pub struct Voice {
     assist: bool,
     /** Which of the model's spoken answers to use (MH_ANSWER_RULES, see house.rs). */
     rules: AnswerRulesFile,
+    /** BLE room presence from Pi scanners (see presence.rs). */
+    pub(crate) presence: crate::presence::Presence,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -142,6 +144,7 @@ impl Voice {
             rules: AnswerRulesFile::open(
                 std::env::var("MH_ANSWER_RULES").unwrap_or_else(|_| "answer-rules.json".into()).into(),
             ),
+            presence: crate::presence::Presence::from_env(),
         })
     }
 }
@@ -161,6 +164,7 @@ pub fn router(voice: Voice) -> Router {
         .route("/api/voice/rooms", get(get_rooms))
         .route("/api/voice/facts", get(get_facts).put(put_facts))
         .merge(crate::automations::routes())
+        .merge(crate::presence::routes())
         .with_state(voice)
 }
 
@@ -189,7 +193,12 @@ async fn handle(State(v): State<Arc<Voice>>, headers: HeaderMap, Json(req): Json
         return (StatusCode::BAD_REQUEST, "text must be 1-500 characters").into_response();
     }
     // Everything below blocks (ureq), so run it off the async workers.
-    let room = req.room.map(|r| r.trim().to_string()).filter(|r| !r.is_empty() && r.len() <= 60);
+    // If the phone didn't send a room, fall back to the Pi BLE presence tracker.
+    let room = req
+        .room
+        .map(|r| r.trim().to_string())
+        .filter(|r| !r.is_empty() && r.len() <= 60)
+        .or_else(|| v.presence.current_room());
     match tokio::task::spawn_blocking(move || run(&v, &text, room.as_deref())).await {
         Ok(body) => Json(body).into_response(),
         Err(e) => {
