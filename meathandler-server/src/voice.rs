@@ -158,6 +158,7 @@ pub fn router(voice: Voice) -> Router {
     Router::new()
         .route("/api/voice", post(handle))
         .route("/api/voice/refresh", post(refresh))
+        .route("/api/voice/rooms", get(get_rooms))
         .route("/api/voice/facts", get(get_facts).put(put_facts))
         .merge(crate::automations::routes())
         .with_state(voice)
@@ -230,6 +231,20 @@ async fn refresh(State(v): State<Arc<Voice>>, headers: HeaderMap) -> Response {
         Ok(Ok(body)) => Json(body).into_response(),
         Ok(Err(e)) => (StatusCode::BAD_GATEWAY, format!("could not read devices from Home Assistant: {e:#}")).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("refresh failed: {e}")).into_response(),
+    }
+}
+
+/// `GET /api/voice/rooms`: Home Assistant's area names, so the phone app can
+/// import its rooms straight from Home Assistant instead of typing each one.
+async fn get_rooms(State(v): State<Arc<Voice>>, headers: HeaderMap) -> Response {
+    if !authorized(&v, &headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    let result = tokio::task::spawn_blocking(move || v.fetch_areas()).await;
+    match result {
+        Ok(Ok(rooms)) => Json(json!({ "rooms": rooms })).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": format!("{e:#}") }))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("{e}") }))).into_response(),
     }
 }
 
@@ -423,6 +438,20 @@ impl Voice {
             .into_string()?;
         let states: Value = serde_json::from_str(&states)?;
         Ok(parse_states(&states))
+    }
+
+    /// Home Assistant's configured Areas (`Settings > Areas, labels & zones`).
+    fn fetch_areas(&self) -> anyhow::Result<Vec<String>> {
+        let tpl = json!({ "template": "{{ areas() | map('area_name') | reject('none') | list | tojson }}" });
+        let (status, body) = self.ha("POST", "/api/template", Some(&tpl))?;
+        if status != 200 {
+            anyhow::bail!("Home Assistant said {status}");
+        }
+        let raw: Vec<String> = serde_json::from_str(body.trim())?;
+        let mut out: Vec<String> = raw.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        out.sort_by_key(|s| s.to_lowercase());
+        out.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        Ok(out)
     }
 
     /// Any Home Assistant REST call: (status, body). Unlike call_service, an
