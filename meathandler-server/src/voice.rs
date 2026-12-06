@@ -179,9 +179,15 @@ pub(crate) fn authorized(v: &Voice, headers: &HeaderMap) -> bool {
 #[derive(Deserialize)]
 struct VoiceRequest {
     text: String,
-    /// The room the phone thinks it's in (from its Wi-Fi node or GPS), if any.
+    /// The room the phone thinks it's in, if any.
     #[serde(default)]
     room: Option<String>,
+    /// The phone's HomeVoice BLE beacon ID (e.g. "7a3f-19b2"), if any.
+    #[serde(default)]
+    beacon: Option<String>,
+    /// Optional person name configured in the phone app.
+    #[serde(default)]
+    person: Option<String>,
 }
 
 async fn handle(State(v): State<Arc<Voice>>, headers: HeaderMap, Json(req): Json<VoiceRequest>) -> Response {
@@ -192,13 +198,16 @@ async fn handle(State(v): State<Arc<Voice>>, headers: HeaderMap, Json(req): Json
     if text.is_empty() || text.len() > 500 {
         return (StatusCode::BAD_REQUEST, "text must be 1-500 characters").into_response();
     }
+    if let (Some(b), Some(p)) = (req.beacon.as_deref(), req.person.as_deref().filter(|p| !p.trim().is_empty())) {
+        v.presence.register_person(b, p);
+    }
     // Everything below blocks (ureq), so run it off the async workers.
-    // If the phone didn't send a room, fall back to the Pi BLE presence tracker.
+    // If the phone didn't send a room, look up that phone's BLE presence room.
     let room = req
         .room
         .map(|r| r.trim().to_string())
         .filter(|r| !r.is_empty() && r.len() <= 60)
-        .or_else(|| v.presence.current_room());
+        .or_else(|| v.presence.room_for(req.beacon.as_deref()));
     match tokio::task::spawn_blocking(move || run(&v, &text, room.as_deref())).await {
         Ok(body) => Json(body).into_response(),
         Err(e) => {
@@ -1096,10 +1105,11 @@ impl Voice {
     }
 }
 
-/// Background loop: load the devices once, then keep the LLM warm. After
-/// the first successful load the list only changes on a manual refresh.
-fn keep_warm(v: &Voice) {
+/// Background loop: load the devices once, keep the LLM warm, and check Home
+/// Assistant `person.*` away states for quiet room-presence beacons.
+fn keep_warm(v: &Arc<Voice>) {
     let mut last_try: Option<Instant> = None;
+    let mut last_person_check: Option<Instant> = None;
     let mut was_up = false;
     loop {
         let have_devices = !v.entities.lock().unwrap_or_else(|p| p.into_inner()).is_empty();
@@ -1110,6 +1120,10 @@ fn keep_warm(v: &Voice) {
                 Err(e) => tracing::warn!("voice: could not list Home Assistant entities, retrying in 30 s: {e:#}"),
             }
             last_try = Some(Instant::now());
+        }
+        if last_person_check.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
+            crate::presence::sync_away_with_ha(v);
+            last_person_check = Some(Instant::now());
         }
         let up = v.llm_healthy();
         if up && !was_up {

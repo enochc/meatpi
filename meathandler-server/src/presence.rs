@@ -1,32 +1,38 @@
-//! Room presence from Raspberry Pi BLE scanners (`POST /api/voice/presence`).
+//! Multi-person BLE room presence from Raspberry Pi scanners (`POST /api/voice/presence`).
 //!
-//! Each Pi (the MeatHandler Pi in the office, plus Pi Zeros in other rooms)
-//! watches for the phone's iBeacon UUID and posts `(room, rssi)`. This module
-//! smooths each room's RSSI, applies hysteresis so doorways don't flicker, and
-//! pushes room changes to Home Assistant as `sensor.homevoice_room`.
+//! Every HomeVoice phone broadcasts the shared HomeVoice iBeacon UUID with its
+//! own auto-generated `(major, minor)` ID (`beacon`, e.g. `"7a3f-19b2"`).
+//! Raspberry Pi scanners forward all HomeVoice beacons they hear — no UUID env
+//! vars needed on any Pi.
+//!
+//! Nightstand rule: once a person enters a room, they stay in that room
+//! indefinitely until another room's scanner hears them OR Home Assistant's
+//! `person.*` entity reports them away from `"home"` (or their phone reports
+//! leaving home Wi-Fi).
 
 use std::{
     collections::HashMap,
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use axum::{
-    extract::State,
+    extract::{Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
     Json, Router,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::voice::{authorized, Voice};
 
-/// Ignore a scanner reading older than this when picking the current room.
+/// Ignore a scanner reading older than this when comparing live signal strength
+/// against a newly heard room; if no other room hears the phone, the person
+/// stays in their last room until they enter another room or leave home.
 const STALE_AFTER: Duration = Duration::from_secs(30);
-/// Clear the current room to "away" if no scanner has heard the beacon for this long.
-const AWAY_AFTER: Duration = Duration::from_secs(90);
 /// A challenger room must beat the current room by at least this many dB while
 /// the current room is still hearing the beacon.
 const HYSTERESIS_DB: f64 = 4.0;
@@ -36,6 +42,8 @@ const HOLD_FOR: Duration = Duration::from_secs(2);
 const MIN_RSSI: f64 = -96.0;
 /// Smoothing factor for per-room RSSI EWMA (0..1; higher reacts faster).
 const ALPHA: f64 = 0.45;
+/// Cap tracked beacons in memory so stray public beacons never grow unbounded.
+const MAX_BEACONS: usize = 64;
 
 #[derive(Debug, Clone)]
 struct RoomReading {
@@ -44,25 +52,45 @@ struct RoomReading {
 }
 
 #[derive(Debug, Default)]
-struct TrackerState {
+struct BeaconTracker {
     rooms: HashMap<String, RoomReading>,
     current: Option<String>,
     pending: Option<(String, Instant)>,
     last_any: Option<Instant>,
 }
 
-/// Thread-safe BLE room presence tracker.
-pub struct Presence {
-    entity_id: String,
-    state: Mutex<TrackerState>,
+#[derive(Debug, Default)]
+struct StateInner {
+    beacons: HashMap<String, BeaconTracker>,
+    /// beacon_id -> friendly person name (e.g. "7a3f-19b2" -> "Enoch").
+    names: HashMap<String, String>,
 }
 
-/// Result of recording a scanner reading.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct PersistedBeacons {
+    #[serde(default)]
+    names: HashMap<String, String>,
+    #[serde(default)]
+    rooms: HashMap<String, String>,
+}
+
+/// Thread-safe multi-person BLE room presence tracker.
+pub struct Presence {
+    entity_id: String,
+    names_file: Option<PathBuf>,
+    state: Mutex<StateInner>,
+}
+
 #[derive(Debug, PartialEq)]
 pub struct Update {
+    pub beacon: String,
+    pub person: Option<String>,
     pub room: Option<String>,
     pub changed: bool,
     pub scanners: HashMap<String, f64>,
+    pub occupants: HashMap<String, String>,
+    /// Other tracked phones/people already in `room` (excluding `beacon`).
+    pub others_in_room: Vec<String>,
 }
 
 impl Presence {
@@ -72,64 +100,303 @@ impl Presence {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "sensor.homevoice_room".to_string());
-        Self { entity_id, state: Mutex::new(TrackerState::default()) }
+        let path: PathBuf = std::env::var("MH_BEACONS_FILE")
+            .unwrap_or_else(|_| "presence-beacons.json".into())
+            .into();
+        let persisted = load_persisted(&path);
+        let mut beacons = HashMap::new();
+        for (b, rm) in persisted.rooms {
+            beacons.insert(
+                b,
+                BeaconTracker {
+                    rooms: HashMap::new(),
+                    current: Some(rm),
+                    pending: None,
+                    last_any: None,
+                },
+            );
+        }
+        Self {
+            entity_id,
+            names_file: Some(path),
+            state: Mutex::new(StateInner { beacons, names: persisted.names }),
+        }
     }
 
-    /// Record one scanner report at `now` and return the resolved room state.
-    pub fn record_at(&self, room: &str, rssi: f64, offset: f64, now: Instant) -> Update {
+    #[cfg(test)]
+    pub fn new_for_test() -> Self {
+        Self {
+            entity_id: "sensor.homevoice_room".into(),
+            names_file: None,
+            state: Mutex::new(StateInner::default()),
+        }
+    }
+
+    /// Associate a `beacon` ID with a person's display name (persisted across restarts).
+    pub fn register_person(&self, beacon: &str, person: &str) -> Option<Update> {
+        let b = norm_beacon(beacon);
+        let p = person.trim();
+        if b.is_empty() {
+            return None;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_name = st.names.get(&b).cloned();
+        if p.is_empty() {
+            st.names.remove(&b);
+        } else {
+            st.names.insert(b.clone(), p.chars().take(40).collect());
+        }
+        if st.names.get(&b) != prev_name.as_ref() {
+            self.persist(&st);
+        }
+        let now = Instant::now();
+        let (room, _, scanners) = Self::resolve_beacon(st.beacons.entry(b.clone()).or_default(), now);
+        let person_opt = st.names.get(&b).cloned();
+        let others_in_room = Self::others_in_room(&mut st, &b, room.as_deref(), now);
+        let occupants = Self::occupants(&mut st, now);
+        Some(Update {
+            beacon: b,
+            person: person_opt,
+            room,
+            changed: true,
+            scanners,
+            occupants,
+            others_in_room,
+        })
+    }
+
+    /// Record one scanner report for `beacon` at `now`.
+    pub fn record_at(&self, beacon: &str, room: &str, rssi: f64, offset: f64, now: Instant) -> Update {
+        let b = norm_beacon(beacon);
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if !st.beacons.contains_key(&b) && st.beacons.len() >= MAX_BEACONS {
+            if let Some(evict) = st
+                .beacons
+                .iter()
+                .filter(|(k, _)| !st.names.contains_key(*k))
+                .min_by_key(|(_, t)| t.last_any)
+                .map(|(k, _)| k.clone())
+            {
+                st.beacons.remove(&evict);
+            }
+        }
         let adjusted = rssi + offset;
+        let tracker = st.beacons.entry(b.clone()).or_default();
         if adjusted >= MIN_RSSI {
-            let entry = st.rooms.entry(room.to_string()).or_insert(RoomReading { rssi: adjusted, seen: now });
+            let entry = tracker.rooms.entry(room.to_string()).or_insert(RoomReading { rssi: adjusted, seen: now });
             if now.saturating_duration_since(entry.seen) > STALE_AFTER {
                 entry.rssi = adjusted;
             } else {
                 entry.rssi = entry.rssi * (1.0 - ALPHA) + adjusted * ALPHA;
             }
             entry.seen = now;
-            st.last_any = Some(now);
+            tracker.last_any = Some(now);
         }
-        Self::resolve(&mut st, now)
+        let (resolved_room, changed, scanners) = Self::resolve_beacon(tracker, now);
+        if changed {
+            self.persist(&st);
+        }
+        let person = st.names.get(&b).cloned();
+        let others_in_room = Self::others_in_room(&mut st, &b, resolved_room.as_deref(), now);
+        let occupants = Self::occupants(&mut st, now);
+        Update {
+            beacon: b,
+            person,
+            room: resolved_room,
+            changed,
+            scanners,
+            occupants,
+            others_in_room,
+        }
     }
 
-    /// Current resolved room (re-checked for staleness at `now`).
-    pub fn current_at(&self, now: Instant) -> Option<String> {
-        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        Self::resolve(&mut st, now).room
-    }
-
-    pub fn current_room(&self) -> Option<String> {
-        self.current_at(Instant::now())
-    }
-
-    /// Snapshot of current room and fresh scanner RSSIs for `GET /api/voice/presence`.
-    pub fn snapshot(&self) -> Value {
+    /// Mark `beacon` as away (called when Home Assistant `person.*` leaves home
+    /// or the phone disconnects from home Wi-Fi).
+    pub fn mark_away(&self, beacon: &str) -> Update {
+        let b = norm_beacon(beacon);
         let now = Instant::now();
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let upd = Self::resolve(&mut st, now);
-        let scanners: serde_json::Map<String, Value> = st
-            .rooms
-            .iter()
-            .map(|(name, r)| {
-                let age_s = now.saturating_duration_since(r.seen).as_secs();
-                (
-                    name.clone(),
-                    json!({
-                        "rssi": (r.rssi * 10.0).round() / 10.0,
-                        "age_s": age_s,
-                        "fresh": now.saturating_duration_since(r.seen) <= STALE_AFTER,
-                    }),
-                )
-            })
-            .collect();
-        json!({
-            "room": upd.room,
-            "entity_id": self.entity_id,
-            "scanners": scanners,
+        let changed = if let Some(t) = st.beacons.get_mut(&b) {
+            let had = t.current.is_some();
+            t.current = None;
+            t.pending = None;
+            t.rooms.clear();
+            had
+        } else {
+            false
+        };
+        if changed {
+            self.persist(&st);
+        }
+        let person = st.names.get(&b).cloned();
+        let occupants = Self::occupants(&mut st, now);
+        Update {
+            beacon: b,
+            person,
+            room: None,
+            changed,
+            scanners: HashMap::new(),
+            occupants,
+            others_in_room: Vec::new(),
+        }
+    }
+
+    /// True when at least one named person currently occupies a room without
+    /// a fresh BLE packet in the last 45s (worth checking HA `person.*` state).
+    pub fn needs_ha_person_check(&self, now: Instant) -> bool {
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.beacons.iter().any(|(b, t)| {
+            t.current.is_some()
+                && st.names.contains_key(b)
+                && t.last_any.is_none_or(|seen| now.saturating_duration_since(seen) > Duration::from_secs(45))
         })
     }
 
-    fn resolve(st: &mut TrackerState, now: Instant) -> Update {
+    /// Given Home Assistant's `/api/states` JSON array, mark any quiet named
+    /// beacon away whose matching `person.*` entity in Home Assistant is not `"home"`.
+    pub fn apply_ha_states(&self, ha_states: &Value, now: Instant) -> Vec<Update> {
+        let Some(arr) = ha_states.as_array() else { return Vec::new() };
+        // Build lookup of Away people in Home Assistant (excluding unknown/unavailable).
+        let mut away_slugs = std::collections::HashSet::new();
+        let mut away_names = Vec::new();
+        for item in arr {
+            let Some(id) = item.get("entity_id").and_then(Value::as_str) else { continue };
+            let Some(slug) = id.strip_prefix("person.") else { continue };
+            let Some(state) = item.get("state").and_then(Value::as_str) else { continue };
+            if matches!(state, "home" | "unknown" | "unavailable") {
+                continue;
+            }
+            away_slugs.insert(slug.to_lowercase());
+            if let Some(fname) = item.pointer("/attributes/friendly_name").and_then(Value::as_str) {
+                away_names.push(fname.trim().to_lowercase());
+            }
+        }
+        if away_slugs.is_empty() {
+            return Vec::new();
+        }
+
+        let to_clear: Vec<String> = {
+            let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.beacons
+                .iter()
+                .filter(|(_, t)| {
+                    t.current.is_some()
+                        && t.last_any.is_none_or(|seen| now.saturating_duration_since(seen) > STALE_AFTER)
+                })
+                .filter_map(|(b, _)| {
+                    let person = st.names.get(b)?;
+                    let p_slug = slugify(person);
+                    let p_lower = person.trim().to_lowercase();
+                    let is_away = away_slugs.contains(&p_slug)
+                        || away_names.iter().any(|fnm| fnm == &p_lower || fnm.starts_with(&format!("{p_lower} ")));
+                    is_away.then(|| b.clone())
+                })
+                .collect()
+        };
+
+        to_clear.into_iter().map(|b| self.mark_away(&b)).filter(|u| u.changed).collect()
+    }
+
+    /// Current resolved room for a specific `beacon` (or most recently seen beacon when `None`).
+    pub fn room_for_at(&self, beacon: Option<&str>, now: Instant) -> Option<String> {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(b) = beacon.map(norm_beacon).filter(|s| !s.is_empty()) {
+            let t = st.beacons.get_mut(&b)?;
+            return Self::resolve_beacon(t, now).0;
+        }
+        let latest_key = st
+            .beacons
+            .iter()
+            .filter_map(|(k, t)| t.last_any.map(|ts| (k.clone(), ts)).or_else(|| t.current.as_ref().map(|_| (k.clone(), now))))
+            .max_by_key(|(_, ts)| *ts)
+            .map(|(k, _)| k)?;
+        let t = st.beacons.get_mut(&latest_key)?;
+        Self::resolve_beacon(t, now).0
+    }
+
+    pub fn room_for(&self, beacon: Option<&str>) -> Option<String> {
+        self.room_for_at(beacon, Instant::now())
+    }
+
+    /// JSON snapshot for `GET /api/voice/presence?beacon=...`.
+    pub fn snapshot(&self, beacon: Option<&str>) -> Value {
+        let now = Instant::now();
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let occupants = Self::occupants(&mut st, now);
+        let target_key = beacon
+            .map(norm_beacon)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                st.beacons
+                    .iter()
+                    .filter_map(|(k, t)| t.last_any.map(|ts| (k.clone(), ts)).or_else(|| t.current.as_ref().map(|_| (k.clone(), now))))
+                    .max_by_key(|(_, ts)| *ts)
+                    .map(|(k, _)| k)
+            });
+
+        let (room, scanners, person) = match target_key.as_ref().and_then(|k| st.beacons.get_mut(k).map(|t| (k.clone(), t))) {
+            Some((k, t)) => {
+                let (rm, _, _) = Self::resolve_beacon(t, now);
+                let sc: serde_json::Map<String, Value> = t
+                    .rooms
+                    .iter()
+                    .map(|(name, r)| {
+                        let age_s = now.saturating_duration_since(r.seen).as_secs();
+                        (
+                            name.clone(),
+                            json!({
+                                "rssi": (r.rssi * 10.0).round() / 10.0,
+                                "age_s": age_s,
+                                "fresh": now.saturating_duration_since(r.seen) <= STALE_AFTER,
+                            }),
+                        )
+                    })
+                    .collect();
+                (rm, sc, st.names.get(&k).cloned())
+            }
+            None => (None, serde_json::Map::new(), target_key.as_ref().and_then(|k| st.names.get(k).cloned())),
+        };
+
+        json!({
+            "room": room,
+            "beacon": target_key,
+            "person": person,
+            "entity_id": person.as_deref().map(person_entity_id).unwrap_or_else(|| self.entity_id.clone()),
+            "scanners": scanners,
+            "occupants": occupants,
+        })
+    }
+
+    fn occupants(st: &mut StateInner, now: Instant) -> HashMap<String, String> {
+        let keys: Vec<String> = st.beacons.keys().cloned().collect();
+        let mut out = HashMap::new();
+        for k in keys {
+            if let Some(t) = st.beacons.get_mut(&k) {
+                if let Some(rm) = Self::resolve_beacon(t, now).0 {
+                    let label = st.names.get(&k).cloned().unwrap_or_else(|| k.clone());
+                    out.insert(label, rm);
+                }
+            }
+        }
+        out
+    }
+
+    fn others_in_room(st: &mut StateInner, self_beacon: &str, room: Option<&str>, now: Instant) -> Vec<String> {
+        let Some(target_room) = room else { return Vec::new() };
+        let keys: Vec<String> = st.beacons.keys().filter(|k| k.as_str() != self_beacon).cloned().collect();
+        let mut others = Vec::new();
+        for k in keys {
+            if let Some(t) = st.beacons.get_mut(&k) {
+                if Self::resolve_beacon(t, now).0.as_deref() == Some(target_room) {
+                    others.push(st.names.get(&k).cloned().unwrap_or_else(|| k.clone()));
+                }
+            }
+        }
+        others.sort();
+        others
+    }
+
+    fn resolve_beacon(st: &mut BeaconTracker, now: Instant) -> (Option<String>, bool, HashMap<String, f64>) {
         let prev = st.current.clone();
         let fresh: HashMap<String, f64> = st
             .rooms
@@ -140,10 +407,9 @@ impl Presence {
 
         if fresh.is_empty() {
             st.pending = None;
-            if st.last_any.is_some_and(|t| now.saturating_duration_since(t) > AWAY_AFTER) {
-                st.current = None;
-            }
-            return Update { changed: st.current != prev, room: st.current.clone(), scanners: fresh };
+            // Nightstand rule: stay in the last room entered until another room
+            // hears this phone or Home Assistant / Wi-Fi marks them away.
+            return (st.current.clone(), st.current != prev, fresh);
         }
 
         let (best_room, best_rssi) = fresh
@@ -161,29 +427,38 @@ impl Presence {
                 st.pending = None;
             }
             Some(ref cur) => match fresh.get(cur).copied() {
-                // Current room's scanner hasn't seen the beacon recently: switch right away.
                 None => {
                     st.current = Some(best_room);
                     st.pending = None;
                 }
-                // Both scanners hear the beacon: require margin + brief hold to stop flickering.
-                Some(cur_rssi) if best_rssi >= cur_rssi + HYSTERESIS_DB => {
-                    match &st.pending {
-                        Some((p, since)) if p == &best_room && now.saturating_duration_since(*since) >= HOLD_FOR => {
-                            st.current = Some(best_room);
-                            st.pending = None;
-                        }
-                        Some((p, _)) if p == &best_room => {}
-                        _ => st.pending = Some((best_room, now)),
+                Some(cur_rssi) if best_rssi >= cur_rssi + HYSTERESIS_DB => match &st.pending {
+                    Some((p, since)) if p == &best_room && now.saturating_duration_since(*since) >= HOLD_FOR => {
+                        st.current = Some(best_room);
+                        st.pending = None;
                     }
-                }
+                    Some((p, _)) if p == &best_room => {}
+                    _ => st.pending = Some((best_room, now)),
+                },
                 Some(_) => {
                     st.pending = None;
                 }
             },
         }
 
-        Update { changed: st.current != prev, room: st.current.clone(), scanners: fresh }
+        (st.current.clone(), st.current != prev, fresh)
+    }
+
+    fn persist(&self, st: &StateInner) {
+        let Some(ref file) = self.names_file else { return };
+        let rooms: HashMap<String, String> = st
+            .beacons
+            .iter()
+            .filter_map(|(k, t)| t.current.as_ref().map(|r| (k.clone(), r.clone())))
+            .collect();
+        let data = PersistedBeacons { names: st.names.clone(), rooms };
+        if let Ok(json) = serde_json::to_string_pretty(&data) {
+            let _ = std::fs::write(file, json);
+        }
     }
 
     pub fn entity_id(&self) -> &str {
@@ -191,8 +466,70 @@ impl Presence {
     }
 }
 
+/// Poll Home Assistant's `person.*` states when any quiet beacon is still in a
+/// room, clearing anyone Home Assistant says has left `"home"`.
+pub fn sync_away_with_ha(v: &Arc<Voice>) {
+    let now = Instant::now();
+    if !v.presence.needs_ha_person_check(now) {
+        return;
+    }
+    let Ok((200, body)) = v.ha("GET", "/api/states", None) else { return };
+    let Ok(states) = serde_json::from_str::<Value>(&body) else { return };
+    for upd in v.presence.apply_ha_states(&states, Instant::now()) {
+        tracing::info!(beacon = %upd.beacon, person = ?upd.person, "presence: HA person left home -> away");
+        push_to_ha(v.clone(), upd);
+    }
+}
+
+fn norm_beacon(s: &str) -> String {
+    let t = s.trim().to_lowercase();
+    if t.is_empty() { "default".to_string() } else { t.chars().take(48).collect() }
+}
+
+fn slugify(s: &str) -> String {
+    s.trim()
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect::<String>()
+        .split('_')
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join("_")
+}
+
+/// `"Enoch Carter"` -> `"sensor.homevoice_room_enoch_carter"`.
+pub fn person_entity_id(person: &str) -> String {
+    let slug = slugify(person);
+    if slug.is_empty() {
+        "sensor.homevoice_room".to_string()
+    } else {
+        format!("sensor.homevoice_room_{slug}")
+    }
+}
+
+fn load_persisted(path: &PathBuf) -> PersistedBeacons {
+    let Ok(s) = std::fs::read_to_string(path) else { return PersistedBeacons::default() };
+    if let Ok(p) = serde_json::from_str::<PersistedBeacons>(&s) {
+        if !p.names.is_empty() || !p.rooms.is_empty() {
+            return p;
+        }
+    }
+    let names: HashMap<String, String> = serde_json::from_str(&s).unwrap_or_default();
+    PersistedBeacons { names, rooms: HashMap::new() }
+}
+
 pub fn routes() -> Router<Arc<Voice>> {
-    Router::new().route("/api/voice/presence", get(get_presence).post(post_presence))
+    Router::new()
+        .route("/api/voice/presence", get(get_presence).post(post_presence))
+        .route("/api/voice/presence/register", post(register_presence))
+        .route("/api/voice/presence/away", post(post_away))
+}
+
+#[derive(Deserialize, Default)]
+struct PresenceQuery {
+    beacon: Option<String>,
+    person: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -200,17 +537,75 @@ struct PresenceReport {
     room: String,
     rssi: f64,
     #[serde(default)]
+    beacon: String,
+    #[serde(default)]
     offset: f64,
 }
 
-async fn get_presence(State(v): State<Arc<Voice>>, headers: HeaderMap) -> Response {
+#[derive(Deserialize)]
+struct RegisterRequest {
+    beacon: String,
+    #[serde(default)]
+    person: String,
+}
+
+#[derive(Deserialize)]
+struct AwayRequest {
+    beacon: String,
+}
+
+async fn get_presence(
+    State(v): State<Arc<Voice>>,
+    headers: HeaderMap,
+    Query(q): Query<PresenceQuery>,
+) -> Response {
     if !authorized(&v, &headers) {
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
-    Json(v.presence.snapshot()).into_response()
+    if let (Some(b), Some(p)) = (q.beacon.as_deref(), q.person.as_deref().filter(|p| !p.trim().is_empty())) {
+        v.presence.register_person(b, p);
+    }
+    Json(v.presence.snapshot(q.beacon.as_deref())).into_response()
 }
 
-async fn post_presence(State(v): State<Arc<Voice>>, headers: HeaderMap, Json(req): Json<PresenceReport>) -> Response {
+async fn register_presence(
+    State(v): State<Arc<Voice>>,
+    headers: HeaderMap,
+    Json(req): Json<RegisterRequest>,
+) -> Response {
+    if !authorized(&v, &headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    if let Some(upd) = v.presence.register_person(&req.beacon, &req.person) {
+        if upd.room.is_some() {
+            push_to_ha(v.clone(), upd);
+        }
+    }
+    Json(v.presence.snapshot(Some(&req.beacon))).into_response()
+}
+
+async fn post_away(
+    State(v): State<Arc<Voice>>,
+    headers: HeaderMap,
+    Json(req): Json<AwayRequest>,
+) -> Response {
+    if !authorized(&v, &headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    let upd = v.presence.mark_away(&req.beacon);
+    let changed = upd.changed;
+    if changed {
+        tracing::info!(beacon = %upd.beacon, person = ?upd.person, "presence: left home Wi-Fi -> away");
+        push_to_ha(v, upd);
+    }
+    Json(json!({ "ok": true, "changed": changed })).into_response()
+}
+
+async fn post_presence(
+    State(v): State<Arc<Voice>>,
+    headers: HeaderMap,
+    Json(req): Json<PresenceReport>,
+) -> Response {
     if !authorized(&v, &headers) {
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
@@ -218,37 +613,69 @@ async fn post_presence(State(v): State<Arc<Voice>>, headers: HeaderMap, Json(req
     if room.is_empty() || room.len() > 60 {
         return (StatusCode::BAD_REQUEST, "room must be 1-60 characters").into_response();
     }
-    let upd = v.presence.record_at(&room, req.rssi, req.offset, Instant::now());
-    if upd.changed {
-        let state_str = upd.room.clone().unwrap_or_else(|| "away".to_string());
-        let scanners = upd.scanners.clone();
-        let entity = v.presence.entity_id().to_string();
-        let v_bg = v.clone();
-        tracing::info!(room = %state_str, ?scanners, "presence: room changed");
-        // Push to Home Assistant off the async worker without delaying the Pi scanner.
-        tokio::task::spawn_blocking(move || {
-            let body = json!({
-                "state": state_str,
-                "attributes": {
-                    "friendly_name": "Current Room",
-                    "icon": "mdi:floor-plan",
-                    "scanners": scanners,
-                }
-            });
-            match v_bg.ha("POST", &format!("/api/states/{entity}"), Some(&body)) {
-                Ok((s, _)) if (200..300).contains(&s) => {}
-                Ok((s, b)) => tracing::warn!(status = s, "presence: HA state update failed: {}", b.chars().take(200).collect::<String>()),
-                Err(e) => tracing::warn!("presence: HA state update error: {e:#}"),
-            }
-        });
-    }
-    Json(json!({
+    let upd = v.presence.record_at(&req.beacon, &room, req.rssi, req.offset, Instant::now());
+    let resp = json!({
         "ok": true,
+        "beacon": upd.beacon,
+        "person": upd.person,
         "room": upd.room,
         "changed": upd.changed,
         "scanners": upd.scanners,
-    }))
-    .into_response()
+    });
+    if upd.changed {
+        tracing::info!(
+            beacon = %upd.beacon,
+            person = ?upd.person,
+            room = ?upd.room,
+            ?upd.scanners,
+            "presence: room changed"
+        );
+        push_to_ha(v, upd);
+    }
+    Json(resp).into_response()
+}
+
+pub fn push_to_ha(v: Arc<Voice>, upd: Update) {
+    let base_entity = v.presence.entity_id().to_string();
+    tokio::task::spawn_blocking(move || {
+        let state_str = upd.room.clone().unwrap_or_else(|| "away".to_string());
+        let already_occupied = !upd.others_in_room.is_empty();
+        if let Some(ref person) = upd.person {
+            let person_entity = person_entity_id(person);
+            let body = json!({
+                "state": state_str,
+                "attributes": {
+                    "friendly_name": format!("{person} Room"),
+                    "icon": "mdi:account-location",
+                    "beacon": upd.beacon,
+                    "room_already_occupied": already_occupied,
+                    "others_in_room": upd.others_in_room,
+                    "scanners": upd.scanners,
+                }
+            });
+            if let Err(e) = v.ha("POST", &format!("/api/states/{person_entity}"), Some(&body)) {
+                tracing::warn!("presence: HA {person_entity} update error: {e:#}");
+            }
+        }
+        let house_body = json!({
+            "state": state_str,
+            "attributes": {
+                "friendly_name": "Current Room",
+                "icon": "mdi:floor-plan",
+                "person": upd.person,
+                "beacon": upd.beacon,
+                "room_already_occupied": already_occupied,
+                "others_in_room": upd.others_in_room,
+                "scanners": upd.scanners,
+                "occupants": upd.occupants,
+            }
+        });
+        match v.ha("POST", &format!("/api/states/{base_entity}"), Some(&house_body)) {
+            Ok((s, _)) if (200..300).contains(&s) => {}
+            Ok((s, b)) => tracing::warn!(status = s, "presence: HA state update failed: {}", b.chars().take(200).collect::<String>()),
+            Err(e) => tracing::warn!("presence: HA state update error: {e:#}"),
+        }
+    });
 }
 
 #[cfg(test)]
@@ -257,41 +684,78 @@ mod tests {
 
     #[test]
     fn picks_first_room_and_requires_hysteresis_plus_hold_to_switch() {
-        let p = Presence::from_env();
+        let p = Presence::new_for_test();
         let t0 = Instant::now();
 
-        let u1 = p.record_at("Office", -58.0, 0.0, t0);
+        let u1 = p.record_at("7a3f-19b2", "Office", -58.0, 0.0, t0);
         assert_eq!(u1.room.as_deref(), Some("Office"));
         assert!(u1.changed);
 
-        // Family Room slightly stronger (+2 dB) is inside hysteresis: stays in Office.
-        let u2 = p.record_at("Family Room", -56.0, 0.0, t0 + Duration::from_secs(1));
+        let u2 = p.record_at("7a3f-19b2", "Family Room", -56.0, 0.0, t0 + Duration::from_secs(1));
         assert_eq!(u2.room.as_deref(), Some("Office"));
         assert!(!u2.changed);
 
-        // Family Room beats Office by > 4 dB: starts hold timer, doesn't flip on first packet.
-        let u3 = p.record_at("Family Room", -48.0, 0.0, t0 + Duration::from_secs(2));
+        let u3 = p.record_at("7a3f-19b2", "Family Room", -48.0, 0.0, t0 + Duration::from_secs(2));
         assert_eq!(u3.room.as_deref(), Some("Office"));
         assert!(!u3.changed);
 
-        // Still ahead after HOLD_FOR (2s): switches to Family Room.
-        let u4 = p.record_at("Family Room", -48.0, 0.0, t0 + Duration::from_secs(5));
+        let u4 = p.record_at("7a3f-19b2", "Family Room", -48.0, 0.0, t0 + Duration::from_secs(5));
         assert_eq!(u4.room.as_deref(), Some("Family Room"));
         assert!(u4.changed);
     }
 
     #[test]
-    fn switches_immediately_when_previous_room_goes_stale_and_clears_when_away() {
-        let p = Presence::from_env();
+    fn tracks_multiple_family_members_independently() {
+        let p = Presence::new_for_test();
         let t0 = Instant::now();
-        p.record_at("Office", -55.0, 0.0, t0);
+        p.register_person("1111-2222", "Enoch");
+        p.register_person("3333-4444", "Sarah");
 
-        // 35s later Office hasn't heard the phone, Kitchen hears it: switches immediately.
-        let u = p.record_at("Kitchen", -65.0, 0.0, t0 + Duration::from_secs(35));
-        assert_eq!(u.room.as_deref(), Some("Kitchen"));
-        assert!(u.changed);
+        p.record_at("1111-2222", "Office", -54.0, 0.0, t0);
+        let u_sarah = p.record_at("3333-4444", "Kitchen", -52.0, 0.0, t0);
 
-        // 95s after Kitchen's last packet, beacon is away.
-        assert_eq!(p.current_at(t0 + Duration::from_secs(135)), None);
+        assert_eq!(p.room_for_at(Some("1111-2222"), t0).as_deref(), Some("Office"));
+        assert_eq!(p.room_for_at(Some("3333-4444"), t0).as_deref(), Some("Kitchen"));
+        assert_eq!(u_sarah.occupants.get("Enoch").map(String::as_str), Some("Office"));
+        assert_eq!(u_sarah.occupants.get("Sarah").map(String::as_str), Some("Kitchen"));
+        assert_eq!(person_entity_id("Enoch"), "sensor.homevoice_room_enoch");
+    }
+
+    #[test]
+    fn entering_occupied_bedroom_flags_others_in_room_even_hours_later() {
+        let p = Presence::new_for_test();
+        let t0 = Instant::now();
+        p.register_person("1111-2222", "Enoch");
+        p.register_person("3333-4444", "Sarah");
+
+        // Sarah goes to bed at 10 PM; phone sits quiet on nightstand for 2 hours.
+        let u_sarah = p.record_at("3333-4444", "Master Bedroom", -55.0, 0.0, t0);
+        assert!(u_sarah.others_in_room.is_empty());
+
+        // Enoch walks in 2 hours later: Sarah is still in Master Bedroom!
+        let u_enoch = p.record_at("1111-2222", "Master Bedroom", -52.0, 0.0, t0 + Duration::from_secs(7200));
+        assert_eq!(u_enoch.room.as_deref(), Some("Master Bedroom"));
+        assert_eq!(u_enoch.others_in_room, vec!["Sarah".to_string()]);
+    }
+
+    #[test]
+    fn home_assistant_person_leaving_home_clears_their_room() {
+        let p = Presence::new_for_test();
+        let t0 = Instant::now();
+        p.register_person("1111-2222", "Enoch");
+        p.register_person("3333-4444", "Sarah");
+        p.record_at("1111-2222", "Office", -54.0, 0.0, t0);
+        p.record_at("3333-4444", "Kitchen", -52.0, 0.0, t0);
+
+        // 2 minutes later: Sarah drove away (person.sarah == "not_home"), Enoch is still "home".
+        let ha_states = json!([
+            { "entity_id": "person.enoch", "state": "home", "attributes": { "friendly_name": "Enoch Carter" } },
+            { "entity_id": "person.sarah", "state": "not_home", "attributes": { "friendly_name": "Sarah Carter" } }
+        ]);
+        let cleared = p.apply_ha_states(&ha_states, t0 + Duration::from_secs(120));
+        assert_eq!(cleared.len(), 1);
+        assert_eq!(cleared[0].person.as_deref(), Some("Sarah"));
+        assert_eq!(p.room_for_at(Some("3333-4444"), t0 + Duration::from_secs(120)), None);
+        assert_eq!(p.room_for_at(Some("1111-2222"), t0 + Duration::from_secs(120)).as_deref(), Some("Office"));
     }
 }
