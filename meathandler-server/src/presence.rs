@@ -12,6 +12,7 @@
 
 use std::{
     collections::HashMap,
+    convert::Infallible,
     path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -20,12 +21,16 @@ use std::{
 use axum::{
     extract::{Query, State},
     http::{HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        IntoResponse, Response,
+    },
     routing::{get, post},
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tokio::sync::broadcast;
 
 use crate::voice::{authorized, Voice};
 
@@ -79,7 +84,15 @@ pub struct Presence {
     entity_id: String,
     names_file: Option<PathBuf>,
     state: Mutex<StateInner>,
+    /// Room changes as `GET /api/voice/presence` snapshots, for open app streams.
+    events: broadcast::Sender<Value>,
 }
+
+/// How often a `live=1` stream (the app's Rooms view) gets a fresh snapshot.
+const STREAM_REFRESH: Duration = Duration::from_secs(10);
+/// "Still here" comment on an otherwise quiet stream, so the phone notices a
+/// dropped connection (it gives up after 40 s of silence).
+const STREAM_KEEPALIVE: Duration = Duration::from_secs(25);
 
 #[derive(Debug, PartialEq)]
 pub struct Update {
@@ -120,6 +133,7 @@ impl Presence {
             entity_id,
             names_file: Some(path),
             state: Mutex::new(StateInner { beacons, names: persisted.names }),
+            events: broadcast::channel(32).0,
         }
     }
 
@@ -129,6 +143,7 @@ impl Presence {
             entity_id: "sensor.homevoice_room".into(),
             names_file: None,
             state: Mutex::new(StateInner::default()),
+            events: broadcast::channel(32).0,
         }
     }
 
@@ -464,6 +479,13 @@ impl Presence {
     pub fn entity_id(&self) -> &str {
         &self.entity_id
     }
+
+    /// Tell open app streams that `beacon`'s room changed.
+    pub fn notify(&self, beacon: &str) {
+        if self.events.receiver_count() > 0 {
+            let _ = self.events.send(self.snapshot(Some(beacon)));
+        }
+    }
 }
 
 /// Poll Home Assistant's `person.*` states when any quiet beacon is still in a
@@ -524,12 +546,16 @@ pub fn routes() -> Router<Arc<Voice>> {
         .route("/api/voice/presence", get(get_presence).post(post_presence))
         .route("/api/voice/presence/register", post(register_presence))
         .route("/api/voice/presence/away", post(post_away))
+        .route("/api/voice/presence/events", get(presence_events))
 }
 
 #[derive(Deserialize, Default)]
 struct PresenceQuery {
     beacon: Option<String>,
     person: Option<String>,
+    /// Events stream only: also send a snapshot every 10 s (signal readings).
+    #[serde(default)]
+    live: Option<u8>,
 }
 
 #[derive(Deserialize)]
@@ -635,7 +661,77 @@ async fn post_presence(
     Json(resp).into_response()
 }
 
+/// `GET /api/voice/presence/events?beacon=...[&live=1]`: Server-Sent Events
+/// for the open app. Sends the current snapshot at once and the new snapshot
+/// whenever this phone's room changes. With `live=1` (the Rooms view) it also
+/// sends a fresh one every [STREAM_REFRESH]; otherwise the stream stays quiet
+/// apart from a tiny keep-alive comment. Each event's data is the same JSON as
+/// `GET /api/voice/presence`.
+async fn presence_events(
+    State(v): State<Arc<Voice>>,
+    headers: HeaderMap,
+    Query(q): Query<PresenceQuery>,
+) -> Response {
+    if !authorized(&v, &headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    let beacon = norm_beacon(q.beacon.as_deref().unwrap_or_default());
+    if let Some(p) = q.person.as_deref().filter(|p| !p.trim().is_empty()) {
+        v.presence.register_person(&beacon, p);
+    }
+
+    struct Stream {
+        v: Arc<Voice>,
+        rx: broadcast::Receiver<Value>,
+        beacon: String,
+        first: bool,
+        tick: Option<tokio::time::Interval>,
+    }
+    let start = tokio::time::Instant::now() + STREAM_REFRESH;
+    let st = Stream {
+        rx: v.presence.events.subscribe(),
+        v,
+        beacon,
+        first: true,
+        tick: (q.live.unwrap_or(0) == 1).then(|| tokio::time::interval_at(start, STREAM_REFRESH)),
+    };
+    let event = |snap: Value| Ok::<_, Infallible>(Event::default().event("presence").data(snap.to_string()));
+    let stream = futures_util::stream::unfold(st, move |mut st| async move {
+        if st.first {
+            st.first = false;
+            let snap = st.v.presence.snapshot(Some(&st.beacon));
+            return Some((event(snap), st));
+        }
+        loop {
+            tokio::select! {
+                got = st.rx.recv() => match got {
+                    Ok(snap) if snap.get("beacon").and_then(Value::as_str) == Some(st.beacon.as_str()) => {
+                        return Some((event(snap), st));
+                    }
+                    Ok(_) => continue,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let snap = st.v.presence.snapshot(Some(&st.beacon));
+                        return Some((event(snap), st));
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return None,
+                },
+                _ = async {
+                    match st.tick.as_mut() {
+                        Some(t) => { t.tick().await; }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    let snap = st.v.presence.snapshot(Some(&st.beacon));
+                    return Some((event(snap), st));
+                }
+            }
+        }
+    });
+    Sse::new(stream).keep_alive(KeepAlive::new().interval(STREAM_KEEPALIVE)).into_response()
+}
+
 pub fn push_to_ha(v: Arc<Voice>, upd: Update) {
+    v.presence.notify(&upd.beacon);
     let base_entity = v.presence.entity_id().to_string();
     tokio::task::spawn_blocking(move || {
         let state_str = upd.room.clone().unwrap_or_else(|| "away".to_string());
@@ -681,6 +777,18 @@ pub fn push_to_ha(v: Arc<Voice>, upd: Update) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn room_changes_reach_open_streams_for_that_phone() {
+        let p = Presence::new_for_test();
+        let mut rx = p.events.subscribe();
+        p.record_at("1111-2222", "Loft", -60.0, 0.0, Instant::now());
+        p.notify("1111-2222");
+        let snap = rx.try_recv().expect("an event");
+        assert_eq!(snap["beacon"], "1111-2222");
+        assert_eq!(snap["room"], "Loft");
+        assert!(snap["scanners"]["Loft"]["fresh"].as_bool().unwrap());
+    }
 
     #[test]
     fn picks_first_room_and_requires_hysteresis_plus_hold_to_switch() {
