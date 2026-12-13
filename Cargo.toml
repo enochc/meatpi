@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = ["crates/meatpi-core", "crates/meatpi-app"]
+# HomeArbitrator is a git submodule with its own workspace.
+exclude = ["home-arbitrator"]
 
 [workspace.package]
 version = "0.1.0"
