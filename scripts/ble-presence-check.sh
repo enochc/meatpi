@@ -14,14 +14,17 @@ HOST="${MH_HOST:-enoch@MeatHandler.local}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LOG="$ROOT/scripts/ble-presence-check.log"
 PKG=com.enoch.homevoice
+# HomeVoice lives in the HomeArbitrator submodule.
+HV=home-arbitrator/homevoice
 exec > >(tee "$LOG") 2>&1
 h() { printf '\n== %s\n' "$*"; }
 
 h "Repo"
 cd "$ROOT"
 git log --oneline -1
-git status --short -- meathandler-server homevoice/pi-ble homevoice/app/src/main | sed 's/^/  /'
-echo "scanner md5 in repo: $(md5 -q homevoice/pi-ble/ble_scanner.py 2>/dev/null || md5sum homevoice/pi-ble/ble_scanner.py | cut -d' ' -f1)"
+git status --short -- meathandler-server | sed 's/^/  /'
+git -C home-arbitrator status --short -- homevoice/pi-ble homevoice/app/src/main | sed 's/^/  home-arbitrator\//'
+echo "scanner md5 in repo: $(md5 -q "$HV/pi-ble/ble_scanner.py" 2>/dev/null || md5sum "$HV/pi-ble/ble_scanner.py" | cut -d' ' -f1)"
 
 h "Phone (adb)"
 if [ -z "${ANDROID_SERIAL:-}" ]; then
@@ -79,7 +82,7 @@ systemctl restart homevoice-ble; sleep 25
 journalctl -u homevoice-ble --since -30s --no-pager | tail -8
 curl -s -m 5 -w '  [HTTP %{http_code}]\n' -H "Authorization: Bearer $MT" http://127.0.0.1:8080/api/voice/presence
 PI
-scp -q "$REMOTE" "$HOST:/tmp/hv-ble-check.sh" && scp -q "$ROOT/homevoice/pi-ble/ble_scanner.py" "$HOST:/tmp/hv-ble_scanner.py" \
+scp -q "$REMOTE" "$HOST:/tmp/hv-ble-check.sh" && scp -q "$ROOT/$HV/pi-ble/ble_scanner.py" "$HOST:/tmp/hv-ble_scanner.py" \
   && ssh -t "$HOST" 'sudo HOME_PIBLE=/tmp bash -c "cp /tmp/hv-ble_scanner.py /tmp/ble_scanner.py; bash /tmp/hv-ble-check.sh; rm -f /tmp/hv-ble-check.sh /tmp/hv-ble_scanner.py /tmp/ble_scanner.py"'
 rm -f "$REMOTE"
 echo; echo "Saved to $LOG"

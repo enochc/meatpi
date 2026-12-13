@@ -5,7 +5,7 @@
 - **Create rules by voice.** Today the voice assistant can only turn existing
   automations on or off, or run them ("turn off the arriving home automation").
   It can't write new ones. Rules are written as YAML in
-  `homevoice/home-assistant/arrive-leave.yaml` and installed from
+  `homevoice/home-assistant/arrive-leave.yaml` (in HomeArbitrator) and installed from
   HomeVoice > Settings > Home & Away. Idea: let the LLM fill in a few fixed
   rule shapes (when I enter/leave a room, at a time, at sunset; turn a device
   on/off), show the result on the phone, and install only after a tap to
@@ -42,5 +42,3 @@
 
 - Review Gemini's BLE commits as a whole and simplify where the Wi-Fi room
   map and BLE presence overlap.
-- Remove the committed `homevoice/pi-ble/__pycache__` from git
-  (`git rm --cached -r homevoice/pi-ble/__pycache__`).
