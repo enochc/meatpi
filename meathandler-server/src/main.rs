@@ -12,7 +12,9 @@
 //! (`MH_HA_ADDR`, default :8444) forwards to Home Assistant (see ha_proxy.rs).
 //!
 //! With `MH_VOICE_TOKEN` set, `POST /api/voice` takes spoken commands from the
-//! phone app and runs them through the EVK's LLM and Home Assistant (voice.rs).
+//! phone app and runs them through the EVK's LLM and Home Assistant (voice.rs),
+//! or hands them to Home Arbitrator when `MH_ARBITRATOR_URL` is set, which
+//! also forwards `/v1/*` there (arbitrator.rs).
 //!
 //! Ingest needs `Authorization: Bearer $MH_TOKEN`. The dashboard and read
 //! API need HTTP Basic auth when `MH_DASH_PASS` is set.
@@ -51,6 +53,7 @@ use tracing_subscriber::EnvFilter;
 mod automations;
 mod battery_mqtt;
 mod charge_watch;
+mod arbitrator;
 mod ha_proxy;
 mod house;
 mod presence;
@@ -226,6 +229,12 @@ async fn main() -> anyhow::Result<()> {
             tracing::info!("MH_VOICE_TOKEN not set, voice commands off");
             app
         }
+    };
+    // Home Arbitrator's API through this TLS port (see arbitrator.rs). Off
+    // unless MH_ARBITRATOR_URL is set.
+    let app = match arbitrator::Arbitrator::from_env() {
+        Some(a) => app.merge(arbitrator::router(a)),
+        None => app,
     };
 
     let http_addr: SocketAddr = env_or("MH_HTTP_ADDR", "0.0.0.0:8080").parse()?;

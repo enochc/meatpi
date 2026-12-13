@@ -62,6 +62,10 @@ set_default MH_HISTORY_IDLE_SECS 600
 # on the EVK. Add MH_HA_TOKEN (a Home Assistant long-lived token) by hand.
 set_default MH_VOICE_TOKEN "$(openssl rand -hex 24)"
 set_default MH_LLM_URL http://10.43.1.211:8080
+# To hand voice to Home Arbitrator (and serve its /v1 API through this TLS
+# port), add by hand: MH_ARBITRATOR_URL=http://127.0.0.1:8095 and
+# MH_ARBITRATOR_TOKEN=<token from `arbitrator client add meathandler`>.
+# Remove them to go back to MeatHandler's own voice pipeline.
 # House facts the voice assistant remembers, and its command log. The log
 # rotates at MH_VOICE_LOG_MAX_MB per file, keeping MH_VOICE_LOG_KEEP old files
 # (default at most ~20 MB in all); MH_VOICE_LOG_MAX_MB=0 turns it off.
