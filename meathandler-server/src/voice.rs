@@ -35,6 +35,12 @@
 //! that ..." and simple clock questions are handled before the model, facts go
 //! into the cached prompt, and every command is logged.
 //!
+//! With `MH_ARBITRATOR_URL` and `MH_ARBITRATOR_TOKEN` set, the pipeline above
+//! runs in Home Arbitrator instead (arbitrator.rs): these routes still check
+//! the phone's token and work out its room, then hand the request to
+//! Arbitrator's `/v1/voice...` routes. MeatHandler then neither loads the
+//! device list nor warms the LLM, so the two never fight over its cache.
+//!
 //! A background thread keeps the LLM warm. On a cold start the EVK takes
 //! about 45 s to read the device list before it can answer, so the thread
 //! sends one throwaway request whenever llama-server comes up (MeatHandler
@@ -61,6 +67,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::arbitrator::Arbitrator;
 use crate::house::{self, AnswerRulesFile, CommandLog, Facts};
 use crate::weather;
 
@@ -73,6 +80,23 @@ const ENTITY_RETRY: Duration = Duration::from_secs(30);
 /// How often it checks llama-server is up. Restarting llama-server takes at
 /// least 6 s (5 s back-off plus loading), so a restart can't slip between checks.
 const HEALTH_EVERY: Duration = Duration::from_secs(5);
+/// How long a command handed to Arbitrator may take (a cold model is slow).
+const VOICE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Send one of the phone's voice routes on to Arbitrator, if voice is handed
+/// to it. None means MeatHandler handles it itself.
+async fn to_arbitrator(v: &Arc<Voice>, method: &'static str, path: &'static str, body: Option<Vec<u8>>) -> Option<Response> {
+    v.arbitrator.as_ref()?;
+    let v = v.clone();
+    Some(
+        crate::arbitrator::forward(move || {
+            let a = v.arbitrator.as_ref().expect("checked");
+            let headers: &[(&str, &str)] = if body.is_some() { &[("Content-Type", "application/json")] } else { &[] };
+            a.call(method, path, None, headers, body.as_deref(), VOICE_TIMEOUT)
+        })
+        .await,
+    )
+}
 
 pub struct Voice {
     token: String,
@@ -93,6 +117,8 @@ pub struct Voice {
     rules: AnswerRulesFile,
     /** BLE room presence from Pi scanners (see presence.rs). */
     pub(crate) presence: crate::presence::Presence,
+    /** Home Arbitrator, when voice is handed to it (MH_ARBITRATOR_URL and MH_ARBITRATOR_TOKEN). */
+    arbitrator: Option<Arbitrator>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -129,7 +155,16 @@ impl Voice {
         if ha_token.is_none() {
             tracing::warn!("MH_HA_TOKEN not set, voice can answer questions but not control devices");
         }
-        tracing::info!(%llm_url, ha = ?ha_url, "voice commands on");
+        let arbitrator = Arbitrator::from_env().filter(|a| {
+            if !a.has_token() {
+                tracing::warn!("MH_ARBITRATOR_URL is set without MH_ARBITRATOR_TOKEN, voice stays in MeatHandler");
+            }
+            a.has_token()
+        });
+        match &arbitrator {
+            Some(a) => tracing::info!(arbitrator = %a.url(), "voice commands on, handled by Arbitrator"),
+            None => tracing::info!(%llm_url, ha = ?ha_url, "voice commands on"),
+        }
         Some(Self {
             token: token.trim().to_string(),
             llm_url,
@@ -145,6 +180,7 @@ impl Voice {
                 std::env::var("MH_ANSWER_RULES").unwrap_or_else(|_| "answer-rules.json".into()).into(),
             ),
             presence: crate::presence::Presence::from_env(),
+            arbitrator,
         })
     }
 }
@@ -208,6 +244,14 @@ async fn handle(State(v): State<Arc<Voice>>, headers: HeaderMap, Json(req): Json
         .map(|r| r.trim().to_string())
         .filter(|r| !r.is_empty() && r.len() <= 60)
         .or_else(|| v.presence.room_for(req.beacon.as_deref()));
+    if v.arbitrator.is_some() {
+        let body = json!({ "text": text, "room": room }).to_string();
+        return crate::arbitrator::forward(move || {
+            let a = v.arbitrator.as_ref().expect("checked");
+            a.call("POST", "/v1/voice", None, &[("Content-Type", "application/json")], Some(body.as_bytes()), VOICE_TIMEOUT)
+        })
+        .await;
+    }
     match tokio::task::spawn_blocking(move || run(&v, &text, room.as_deref())).await {
         Ok(body) => Json(body).into_response(),
         Err(e) => {
@@ -223,6 +267,9 @@ async fn handle(State(v): State<Arc<Voice>>, headers: HeaderMap, Json(req): Json
 async fn refresh(State(v): State<Arc<Voice>>, headers: HeaderMap) -> Response {
     if !authorized(&v, &headers) {
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    if let Some(r) = to_arbitrator(&v, "POST", "/v1/voice/refresh", None).await {
+        return r;
     }
     let result = tokio::task::spawn_blocking(move || {
         let started = Instant::now();
@@ -258,6 +305,9 @@ async fn get_rooms(State(v): State<Arc<Voice>>, headers: HeaderMap) -> Response 
     if !authorized(&v, &headers) {
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
+    if let Some(r) = to_arbitrator(&v, "GET", "/v1/voice/rooms", None).await {
+        return r;
+    }
     let result = tokio::task::spawn_blocking(move || v.fetch_areas()).await;
     match result {
         Ok(Ok(rooms)) => Json(json!({ "rooms": rooms })).into_response(),
@@ -270,6 +320,9 @@ async fn get_rooms(State(v): State<Arc<Voice>>, headers: HeaderMap) -> Response 
 async fn get_facts(State(v): State<Arc<Voice>>, headers: HeaderMap) -> Response {
     if !authorized(&v, &headers) {
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    if let Some(r) = to_arbitrator(&v, "GET", "/v1/voice/facts", None).await {
+        return r;
     }
     Json(json!({ "facts": v.facts.text(), "max_chars": house::MAX_FACTS_CHARS })).into_response()
 }
@@ -284,6 +337,10 @@ struct FactsRequest {
 async fn put_facts(State(v): State<Arc<Voice>>, headers: HeaderMap, Json(req): Json<FactsRequest>) -> Response {
     if !authorized(&v, &headers) {
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    let body = json!({ "facts": req.facts }).to_string().into_bytes();
+    if let Some(r) = to_arbitrator(&v, "PUT", "/v1/voice/facts", Some(body)).await {
+        return r;
     }
     match v.facts.set(&req.facts) {
         Ok(()) => Json(json!({ "ok": true, "facts": v.facts.text() })).into_response(),
@@ -438,6 +495,12 @@ impl Voice {
     /// Reload the devices from Home Assistant. An empty answer doesn't replace
     /// a good list (Home Assistant still starting up, or a bad token).
     pub(crate) fn refresh_entities(&self) -> anyhow::Result<EntityDiff> {
+        if let Some(a) = &self.arbitrator {
+            // Arbitrator owns the device list: have it re-read Home Assistant.
+            let r = a.call("POST", "/v1/refresh", None, &[], None, Duration::from_secs(60))?;
+            anyhow::ensure!(r.status == 200 || r.status == 409, "Arbitrator said {}", r.status);
+            return Ok(EntityDiff { count: 0, added: Vec::new(), removed: Vec::new() });
+        }
         let fresh = self.fetch_entities()?;
         let mut cur = self.entities.lock().unwrap_or_else(|p| p.into_inner());
         let diff = diff_entities(&cur, &fresh);
@@ -1112,6 +1175,15 @@ fn keep_warm(v: &Arc<Voice>) {
     let mut last_person_check: Option<Instant> = None;
     let mut was_up = false;
     loop {
+        if v.arbitrator.is_some() {
+            // Arbitrator has the devices and warms the LLM; only presence is left here.
+            if last_person_check.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
+                crate::presence::sync_away_with_ha(v);
+                last_person_check = Some(Instant::now());
+            }
+            std::thread::sleep(HEALTH_EVERY);
+            continue;
+        }
         let have_devices = !v.entities.lock().unwrap_or_else(|p| p.into_inner()).is_empty();
         if !have_devices && last_try.is_none_or(|t| t.elapsed() >= ENTITY_RETRY) {
             match v.refresh_entities() {

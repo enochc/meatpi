@@ -131,3 +131,23 @@ The dashboard header has a **Home** link to it.
 - Home Assistant sees every remote client as 10.43.1.57, so no
   `trusted_proxies` entry is needed. Leave `ip_ban_enabled` off, or one bad
   login would ban the proxy and lock everyone out.
+
+## Voice through Home Arbitrator
+
+The voice pipeline also runs in [Home Arbitrator](https://github.com/enochc/HomeArbitrator),
+which builds the model's device list from its own database (names, aliases
+and rooms set in its app). To hand voice to it, add to `/etc/meathandler/env`:
+
+```
+MH_ARBITRATOR_URL=http://127.0.0.1:8095
+MH_ARBITRATOR_TOKEN=<token from `arbitrator client add meathandler`>
+```
+
+and restart MeatHandler. The phone keeps calling `/api/voice` with
+`MH_VOICE_TOKEN`; MeatHandler checks it, works out the room from BLE
+presence, and forwards to Arbitrator's `/v1/voice`. `/api/voice/refresh`,
+`/api/voice/rooms` and `/api/voice/facts` go the same way, and `/v1/*` is
+passed through as-is for Arbitrator's own clients. Automations and presence
+stay here. MeatHandler then stops loading the device list and warming the
+LLM, and Arbitrator logs the commands. Remove both lines and restart to go
+back.
