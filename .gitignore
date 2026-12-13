@@ -12,3 +12,6 @@ docs/config_*.json
 # Local tool settings
 .claude/
 .idea/
+__pycache__/
+*.pyc
+scripts/ble-presence-check.log

@@ -53,6 +53,7 @@ mod battery_mqtt;
 mod charge_watch;
 mod ha_proxy;
 mod house;
+mod presence;
 mod voice;
 mod weather;
 

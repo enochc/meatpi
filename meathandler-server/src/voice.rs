@@ -91,6 +91,8 @@ pub struct Voice {
     assist: bool,
     /** Which of the model's spoken answers to use (MH_ANSWER_RULES, see house.rs). */
     rules: AnswerRulesFile,
+    /** BLE room presence from Pi scanners (see presence.rs). */
+    pub(crate) presence: crate::presence::Presence,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -142,6 +144,7 @@ impl Voice {
             rules: AnswerRulesFile::open(
                 std::env::var("MH_ANSWER_RULES").unwrap_or_else(|_| "answer-rules.json".into()).into(),
             ),
+            presence: crate::presence::Presence::from_env(),
         })
     }
 }
@@ -158,8 +161,10 @@ pub fn router(voice: Voice) -> Router {
     Router::new()
         .route("/api/voice", post(handle))
         .route("/api/voice/refresh", post(refresh))
+        .route("/api/voice/rooms", get(get_rooms))
         .route("/api/voice/facts", get(get_facts).put(put_facts))
         .merge(crate::automations::routes())
+        .merge(crate::presence::routes())
         .with_state(voice)
 }
 
@@ -174,9 +179,15 @@ pub(crate) fn authorized(v: &Voice, headers: &HeaderMap) -> bool {
 #[derive(Deserialize)]
 struct VoiceRequest {
     text: String,
-    /// The room the phone thinks it's in (from its Wi-Fi node or GPS), if any.
+    /// The room the phone thinks it's in, if any.
     #[serde(default)]
     room: Option<String>,
+    /// The phone's HomeVoice BLE beacon ID (e.g. "7a3f-19b2"), if any.
+    #[serde(default)]
+    beacon: Option<String>,
+    /// Optional person name configured in the phone app.
+    #[serde(default)]
+    person: Option<String>,
 }
 
 async fn handle(State(v): State<Arc<Voice>>, headers: HeaderMap, Json(req): Json<VoiceRequest>) -> Response {
@@ -187,8 +198,16 @@ async fn handle(State(v): State<Arc<Voice>>, headers: HeaderMap, Json(req): Json
     if text.is_empty() || text.len() > 500 {
         return (StatusCode::BAD_REQUEST, "text must be 1-500 characters").into_response();
     }
+    if let (Some(b), Some(p)) = (req.beacon.as_deref(), req.person.as_deref().filter(|p| !p.trim().is_empty())) {
+        v.presence.register_person(b, p);
+    }
     // Everything below blocks (ureq), so run it off the async workers.
-    let room = req.room.map(|r| r.trim().to_string()).filter(|r| !r.is_empty() && r.len() <= 60);
+    // If the phone didn't send a room, look up that phone's BLE presence room.
+    let room = req
+        .room
+        .map(|r| r.trim().to_string())
+        .filter(|r| !r.is_empty() && r.len() <= 60)
+        .or_else(|| v.presence.room_for(req.beacon.as_deref()));
     match tokio::task::spawn_blocking(move || run(&v, &text, room.as_deref())).await {
         Ok(body) => Json(body).into_response(),
         Err(e) => {
@@ -230,6 +249,20 @@ async fn refresh(State(v): State<Arc<Voice>>, headers: HeaderMap) -> Response {
         Ok(Ok(body)) => Json(body).into_response(),
         Ok(Err(e)) => (StatusCode::BAD_GATEWAY, format!("could not read devices from Home Assistant: {e:#}")).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("refresh failed: {e}")).into_response(),
+    }
+}
+
+/// `GET /api/voice/rooms`: Home Assistant's area names, so the phone app can
+/// import its rooms straight from Home Assistant instead of typing each one.
+async fn get_rooms(State(v): State<Arc<Voice>>, headers: HeaderMap) -> Response {
+    if !authorized(&v, &headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    let result = tokio::task::spawn_blocking(move || v.fetch_areas()).await;
+    match result {
+        Ok(Ok(rooms)) => Json(json!({ "rooms": rooms })).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": format!("{e:#}") }))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("{e}") }))).into_response(),
     }
 }
 
@@ -423,6 +456,20 @@ impl Voice {
             .into_string()?;
         let states: Value = serde_json::from_str(&states)?;
         Ok(parse_states(&states))
+    }
+
+    /// Home Assistant's configured Areas (`Settings > Areas, labels & zones`).
+    fn fetch_areas(&self) -> anyhow::Result<Vec<String>> {
+        let tpl = json!({ "template": "{{ areas() | map('area_name') | reject('none') | list | tojson }}" });
+        let (status, body) = self.ha("POST", "/api/template", Some(&tpl))?;
+        if status != 200 {
+            anyhow::bail!("Home Assistant said {status}");
+        }
+        let raw: Vec<String> = serde_json::from_str(body.trim())?;
+        let mut out: Vec<String> = raw.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        out.sort_by_key(|s| s.to_lowercase());
+        out.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        Ok(out)
     }
 
     /// Any Home Assistant REST call: (status, body). Unlike call_service, an
@@ -1058,10 +1105,11 @@ impl Voice {
     }
 }
 
-/// Background loop: load the devices once, then keep the LLM warm. After
-/// the first successful load the list only changes on a manual refresh.
-fn keep_warm(v: &Voice) {
+/// Background loop: load the devices once, keep the LLM warm, and check Home
+/// Assistant `person.*` away states for quiet room-presence beacons.
+fn keep_warm(v: &Arc<Voice>) {
     let mut last_try: Option<Instant> = None;
+    let mut last_person_check: Option<Instant> = None;
     let mut was_up = false;
     loop {
         let have_devices = !v.entities.lock().unwrap_or_else(|p| p.into_inner()).is_empty();
@@ -1072,6 +1120,10 @@ fn keep_warm(v: &Voice) {
                 Err(e) => tracing::warn!("voice: could not list Home Assistant entities, retrying in 30 s: {e:#}"),
             }
             last_try = Some(Instant::now());
+        }
+        if last_person_check.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
+            crate::presence::sync_away_with_ha(v);
+            last_person_check = Some(Instant::now());
         }
         let up = v.llm_healthy();
         if up && !was_up {
