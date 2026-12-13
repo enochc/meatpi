@@ -1,3 +1,4 @@
 [submodule "home-arbitrator"]
 	path = home-arbitrator
 	url = https://github.com/enochc/HomeArbitrator.git
+	branch = main
