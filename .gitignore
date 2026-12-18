@@ -21,3 +21,4 @@ scripts/ble-presence-check.log
 !.env.example
 *.inf
 *.ini
+home-arbitrator
