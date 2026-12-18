@@ -24,7 +24,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SERVER="$ROOT/meathandler-server"
 if [ -f "$ROOT/.env" ]; then set -a; . "$ROOT/.env"; set +a; fi
 HOST="${MH_HOST:-enoch@MeatHandler.local}"
-: "${MH_LAN_IP:?Set MH_LAN_IP (the Pi's LAN address) in .env}"
+: "${MH_LAN_IP:?Set MH_LAN_IP (LAN address of the Pi) in .env}"
 : "${MH_HTTP_ADDR:?Set MH_HTTP_ADDR (e.g. 0.0.0.0:<port>) in .env}"
 HEALTH="http://$MH_LAN_IP:${MH_HTTP_ADDR##*:}/healthz"
 
