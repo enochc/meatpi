@@ -19,10 +19,11 @@
 //!
 //! Floor gate: phones with a barometer also report how far they have climbed
 //! (`climb_m`, from air pressure) since they started walking. With each room's
-//! floor known (Home Assistant areas, or `MH_ROOM_FLOORS`), a walking phone
-//! that hasn't taken the stairs only moves between rooms on its floor, and one
-//! that has only moves to a room on another floor. Home Assistant doesn't
-//! expose which floor is above which, so the direction isn't used.
+//! floor known (Home Arbitrator, else Home Assistant areas, or
+//! `MH_ROOM_FLOORS`), a walking phone that hasn't taken the stairs only moves
+//! between rooms on its floor, and one that has only moves to a room on
+//! another floor: above it after climbing, below it after going down, when
+//! the floors' levels are known.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -74,11 +75,24 @@ const MOVING_EXPIRES: Duration = Duration::from_secs(150);
 /// Climbing at least this far (in metres, either way) counts as taking the
 /// stairs. A storey is about 3 m; the phone may miss the first steps.
 const FLOOR_CHANGE_M: f64 = 1.8;
-/// Room floors from Home Assistant are fetched again after this long, and only
-/// when a phone reports motion, so an idle house sends no requests.
+/// Room floors are fetched again after this long (or after an edit passes
+/// through to Arbitrator), and only when a phone reports motion, so an idle
+/// house sends no requests.
 const FLOORS_MAX_AGE: Duration = Duration::from_secs(3600);
 /// Rooms whose floor is remembered (scanner room names plus HA area names/ids).
 const MAX_FLOOR_ROOMS: usize = 128;
+
+/// Set when a room or floor edit passes through `/v1` to Arbitrator, so the
+/// next walk loads the new floors.
+pub static FLOORS_EDITED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The floor a room is on: an id to compare, and its level (0 ground, 1 up,
+/// -1 basement) when the source knows it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FloorInfo {
+    pub id: String,
+    pub level: Option<i64>,
+}
 
 /// What the phone last said about its own motion.
 #[derive(Debug, Clone, Copy)]
@@ -140,9 +154,11 @@ struct StateInner {
     names: HashMap<String, String>,
     /// scanner room -> its last report. Not persisted.
     scanners: HashMap<String, ScannerStat>,
-    /// Lower-case room name -> floor id, and when it was loaded.
-    floors: HashMap<String, String>,
+    /// Lower-case room name -> its floor, and when it was loaded.
+    floors: HashMap<String, FloorInfo>,
     floors_at: Option<Instant>,
+    /// Arbitrator's ETag for `/v1/home`, so an unchanged home costs a 304.
+    floors_etag: Option<String>,
     /// Recent room changes, oldest first. Not persisted.
     changes: VecDeque<Change>,
 }
@@ -350,21 +366,33 @@ impl Presence {
     }
 
     /// Replace the room -> floor map (names matched without case).
-    pub fn set_floors(&self, floors: HashMap<String, String>, now: Instant) {
+    pub fn set_floors(&self, floors: HashMap<String, FloorInfo>, now: Instant) {
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         st.floors = floors
             .into_iter()
-            .filter(|(r, f)| !r.trim().is_empty() && !f.trim().is_empty())
+            .filter(|(r, f)| !r.trim().is_empty() && !f.id.trim().is_empty())
             .take(MAX_FLOOR_ROOMS)
-            .map(|(r, f)| (r.trim().to_lowercase(), f.trim().to_string()))
+            .map(|(r, f)| (r.trim().to_lowercase(), f))
             .collect();
         st.floors_at = Some(now);
     }
 
-    /// True when the room floors were never loaded or are over an hour old.
+    /// True when the room floors were never loaded, are over an hour old, or
+    /// were edited in Arbitrator since.
     pub fn floors_stale(&self, now: Instant) -> bool {
+        if FLOORS_EDITED.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            return true;
+        }
         let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         st.floors_at.is_none_or(|t| now.saturating_duration_since(t) > FLOORS_MAX_AGE)
+    }
+
+    fn floors_etag(&self) -> Option<String> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).floors_etag.clone()
+    }
+
+    fn set_floors_etag(&self, etag: Option<String>) {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).floors_etag = etag;
     }
 
     /// Mark the floors as just checked without changing them (a failed fetch
@@ -642,7 +670,7 @@ impl Presence {
 
     fn resolve_beacon(
         st: &mut BeaconTracker,
-        floors: &HashMap<String, String>,
+        floors: &HashMap<String, FloorInfo>,
         now: Instant,
     ) -> (Option<String>, bool, HashMap<String, f64>) {
         let prev = st.current.clone();
@@ -657,15 +685,21 @@ impl Presence {
         // the current room, so the switch to the new floor needs no margin.
         // `fresh` itself is returned unfiltered so every reading still shows.
         let floor_of = |room: &str| floors.get(&room.to_lowercase());
+        // Metres climbed since entering the current room, while walking.
         let climbed = match (st.current.as_deref().and_then(floor_of), st.motion.and_then(|m| m.climb)) {
-            (Some(_), Some(climb)) if st.motion.is_some_and(|m| m.allows_switch(now)) => {
-                Some((climb - st.climb_at_room).abs() >= FLOOR_CHANGE_M)
-            }
+            (Some(_), Some(climb)) if st.motion.is_some_and(|m| m.allows_switch(now)) => Some(climb - st.climb_at_room),
             _ => None,
         };
         let cur_floor = st.current.as_deref().and_then(floor_of);
         let reachable = |room: &str| match (climbed, cur_floor, floor_of(room)) {
-            (Some(stairs), Some(cf), Some(rf)) => (rf != cf) == stairs,
+            (Some(d), Some(cf), Some(rf)) if d.abs() < FLOOR_CHANGE_M => rf.id == cf.id,
+            (Some(d), Some(cf), Some(rf)) => {
+                rf.id != cf.id
+                    && match (cf.level, rf.level) {
+                        (Some(a), Some(b)) => (b > a) == (d > 0.0),
+                        _ => true,
+                    }
+            }
             _ => true,
         };
         let candidates: HashMap<String, f64> =
@@ -770,20 +804,41 @@ pub fn sync_away_with_ha(v: &Arc<Voice>) {
     }
 }
 
-/// Load which floor each room is on: `MH_ROOM_FLOORS` (`Loft=top,Office=basement`)
-/// when set, otherwise Home Assistant's areas and their floors, by area name
-/// and area id so either spelling of a scanner's room matches.
+/// Load which floor each room is on, first source that has any:
+/// `MH_ROOM_FLOORS` (`Loft=2,Family Room=1,Office=0`; a number is the level),
+/// Home Arbitrator's rooms and floors (what the app edits, with levels), then
+/// Home Assistant's areas and their floors (no levels), by area name and id.
 pub fn refresh_floors(v: &Arc<Voice>) {
     let now = Instant::now();
     if let Some(map) = std::env::var("MH_ROOM_FLOORS").ok().and_then(|s| parse_room_floors(&s)) {
         v.presence.set_floors(map, now);
         return;
     }
+    if let Some(a) = v.arbitrator.as_ref().filter(|a| a.has_token()) {
+        let etag = v.presence.floors_etag();
+        let headers: Vec<(&str, &str)> = etag.as_deref().map(|e| ("If-None-Match", e)).into_iter().collect();
+        match a.call("GET", "/v1/home", None, &headers, None, Duration::from_secs(15)) {
+            Ok(r) if r.status == 304 => return,
+            Ok(r) if r.status == 200 => match serde_json::from_slice::<Value>(&r.body).map(|h| floors_from_home(&h)) {
+                Ok(map) if !map.is_empty() => {
+                    tracing::info!(rooms = map.len(), "presence: room floors loaded from Arbitrator");
+                    v.presence.set_floors(map, now);
+                    v.presence.set_floors_etag(r.etag);
+                    return;
+                }
+                Ok(_) => tracing::info!("presence: Arbitrator has no rooms on floors; trying Home Assistant"),
+                Err(e) => tracing::warn!("presence: room floors: bad home from Arbitrator: {e}"),
+            },
+            Ok(r) => tracing::warn!(status = r.status, "presence: room floors: Arbitrator refused /v1/home"),
+            Err(e) => tracing::warn!("presence: room floors from Arbitrator: {e:#}"),
+        }
+    }
     let tpl = json!({ "template": FLOORS_TEMPLATE });
     match v.ha("POST", "/api/template", Some(&tpl)) {
         Ok((200, body)) => match serde_json::from_str::<HashMap<String, Option<String>>>(body.trim()) {
             Ok(raw) => {
-                let map: HashMap<String, String> = raw.into_iter().filter_map(|(k, f)| Some((k, f?))).collect();
+                let map: HashMap<String, FloorInfo> =
+                    raw.into_iter().filter_map(|(k, f)| Some((k, FloorInfo { id: f?, level: None }))).collect();
                 tracing::info!(rooms = map.len(), "presence: room floors loaded from Home Assistant");
                 v.presence.set_floors(map, now);
             }
@@ -798,16 +853,38 @@ pub fn refresh_floors(v: &Arc<Voice>) {
 const FLOORS_TEMPLATE: &str = "{% set ns = namespace(m={}) %}{% for a in areas() %}\
 {% set ns.m = dict(ns.m, **{area_name(a): floor_id(a), a: floor_id(a)}) %}{% endfor %}{{ ns.m | tojson }}";
 
-fn parse_room_floors(s: &str) -> Option<HashMap<String, String>> {
-    let map: HashMap<String, String> = s
+fn parse_room_floors(s: &str) -> Option<HashMap<String, FloorInfo>> {
+    let map: HashMap<String, FloorInfo> = s
         .split(',')
         .filter_map(|pair| {
             let (room, floor) = pair.split_once('=')?;
             let (room, floor) = (room.trim(), floor.trim());
-            (!room.is_empty() && !floor.is_empty()).then(|| (room.to_string(), floor.to_string()))
+            let info = FloorInfo { id: floor.to_string(), level: floor.parse().ok() };
+            (!room.is_empty() && !floor.is_empty()).then(|| (room.to_string(), info))
         })
         .collect();
     (!map.is_empty()).then_some(map)
+}
+
+/// Rooms (by name and alias) on a floor, from Arbitrator's `GET /v1/home`.
+fn floors_from_home(home: &Value) -> HashMap<String, FloorInfo> {
+    let floors: HashMap<i64, Option<i64>> = home["floors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|f| Some((f["id"].as_i64()?, f["level"].as_i64())))
+        .collect();
+    let mut out = HashMap::new();
+    for r in home["rooms"].as_array().into_iter().flatten() {
+        let Some(fid) = r["floor_id"].as_i64() else { continue };
+        let Some(level) = floors.get(&fid) else { continue };
+        let info = FloorInfo { id: fid.to_string(), level: *level };
+        let names = r["name"].as_str().into_iter().chain(r["aliases"].as_array().into_iter().flatten().filter_map(Value::as_str));
+        for n in names {
+            out.insert(n.to_string(), info.clone());
+        }
+    }
+    out
 }
 
 /// `"moving"`, `"still"` (a stale "moving" counts as still) or `null` when the
@@ -1334,8 +1411,9 @@ mod tests {
     }
 
     fn house(p: &Presence, now: Instant) {
+        // No levels, as Home Assistant gives them.
         let floors = [("Loft", "top"), ("Master Bedroom", "top"), ("family room", "main"), ("Office", "basement")];
-        p.set_floors(floors.iter().map(|(r, f)| (r.to_string(), f.to_string())).collect(), now);
+        p.set_floors(floors.iter().map(|(r, f)| (r.to_string(), FloorInfo { id: f.to_string(), level: None })).collect(), now);
     }
 
     #[test]
@@ -1377,7 +1455,7 @@ mod tests {
         assert_eq!(u.room.as_deref(), Some("Family Room"));
         let v = p.people_at(t0 + Duration::from_secs(12));
         assert_eq!(v["people"][0]["motion"]["climb_m"], -3.1);
-        assert_eq!(v["floors"]["office"], "basement");
+        assert_eq!(v["floors"]["office"]["id"], "basement");
     }
 
     #[test]
@@ -1400,9 +1478,41 @@ mod tests {
 
     #[test]
     fn room_floors_env_parses() {
-        let m = parse_room_floors(" Loft = top ,Office=basement,bad, =x").unwrap();
+        let m = parse_room_floors(" Loft = 2 ,Office=basement,bad, =x").unwrap();
         assert_eq!(m.len(), 2);
-        assert_eq!(m["Loft"], "top");
+        assert_eq!(m["Loft"], FloorInfo { id: "2".into(), level: Some(2) });
+        assert_eq!(m["Office"].level, None);
         assert!(parse_room_floors("").is_none());
+    }
+
+    #[test]
+    fn known_levels_tell_up_from_down() {
+        let p = Presence::new_for_test();
+        let t0 = Instant::now();
+        p.set_floors(parse_room_floors("Loft=2,Master Bedroom=2,Family Room=1,Office=0").unwrap(), t0);
+        let b = "1111-2222";
+        p.record_at(b, "Family Room", -55.0, 0.0, t0);
+        p.set_motion_at(b, Some(true), Some(0.0), t0);
+        // Up the stairs: the basement Office can't be it, even if it is loudest.
+        p.set_motion_at(b, Some(true), Some(3.0), t0 + Duration::from_secs(4));
+        p.record_at(b, "Office", -45.0, 0.0, t0 + Duration::from_secs(5));
+        let u = p.record_at(b, "Loft", -60.0, 0.0, t0 + Duration::from_secs(5));
+        assert_eq!(u.room.as_deref(), Some("Loft"));
+    }
+
+    #[test]
+    fn floors_come_from_arbitrators_home() {
+        let home = json!({
+            "floors": [{ "id": 1, "level": 0 }, { "id": 2, "level": 1 }],
+            "rooms": [
+                { "name": "Family Room", "floor_id": 1, "aliases": ["den"] },
+                { "name": "Loft", "floor_id": 2, "aliases": [] },
+                { "name": "Garage", "floor_id": null },
+            ]
+        });
+        let m = floors_from_home(&home);
+        assert_eq!(m.len(), 3);
+        assert_eq!(m["den"], FloorInfo { id: "1".into(), level: Some(0) });
+        assert_eq!(m["Loft"].level, Some(1));
     }
 }
