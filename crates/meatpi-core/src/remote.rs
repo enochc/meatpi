@@ -4,8 +4,9 @@
 //! values to MeatHandler, so the dongle's ELM327 socket is closed. This module
 //! fetches `GET /api/latest` from MeatHandler and turns it into the same
 //! [`Sample`] the TCP path produces, so the UI does not care where data came
-//! from. It also works away from home, since MeatHandler is reachable at
-//! meathandler.ddns.net.
+//! from. It also works away from home, since MeatHandler has a public
+//! address. That address is local configuration (`MEATHANDLER_URL` in the
+//! gitignored .env), never a constant here.
 
 use crate::error::{Error, Result};
 use crate::telemetry::Sample;
@@ -13,8 +14,6 @@ use crate::telemetry::Sample;
 use base64::Engine;
 use serde_json::Value;
 use std::time::Duration;
-
-pub const DEFAULT_URL: &str = "https://meathandler.ddns.net:8443";
 
 /// WiCAN AutoPID names from the dongle's "Kia: EV6" vehicle profile, mapped to
 /// the keys in [`crate::profile`]. Both read the same 0x7E4 BMS frames, so the
@@ -63,7 +62,7 @@ pub struct RemoteClient {
 
 #[cfg(feature = "remote")]
 impl RemoteClient {
-    /// `base_url` is the server root, e.g. [`DEFAULT_URL`]. An empty password
+    /// `base_url` is the server root, e.g. `https://<meathandler-host>:<port>`. An empty password
     /// sends no credentials.
     pub fn new(base_url: &str, user: &str, pass: &str, timeout: Duration) -> Self {
         let agent = ureq::AgentBuilder::new().timeout(timeout).build();

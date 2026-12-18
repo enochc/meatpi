@@ -1,6 +1,6 @@
 //! Command-line probe for verifying the dongle and the decode offsets.
 //!
-//!     cargo run -p meatpi-core --example probe -- 10.43.1.39:35000
+//!     cargo run -p meatpi-core --example probe -- <dongle-ip>:35000
 //!     cargo run -p meatpi-core --example probe -- --sim
 //!
 //! Prints the adapter identity, the raw response to each request, and the

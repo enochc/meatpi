@@ -93,7 +93,11 @@ pub fn run() -> Result<(), slint::PlatformError> {
         let ui = ui.as_weak();
         move || {
             let Some(ui) = ui.upgrade() else { return };
-            match home::open_app(&home::ha_url(&ui.get_remote_url())) {
+            let Some(url) = home::ha_url(&ui.get_remote_url(), home::HA_PORT) else {
+                push_log(&ui, "Home Assistant: set the MeatHandler URL, and MEATHANDLER_HA_PORT in .env before building".into());
+                return;
+            };
+            match home::open_app(&url) {
                 Ok(home::Launch::Opened) => {}
                 Ok(home::Launch::NotInstalled) => ui.set_ha_prompt(true),
                 Err(e) => push_log(&ui, format!("Home Assistant: {e}")),
@@ -115,8 +119,13 @@ pub fn run() -> Result<(), slint::PlatformError> {
         move || {
             let Some(ui) = ui.upgrade() else { return };
             ui.set_ha_prompt(false);
-            if let Err(e) = home::open_url(&home::ha_url(&ui.get_remote_url())) {
-                push_log(&ui, format!("Home Assistant: {e}"));
+            match home::ha_url(&ui.get_remote_url(), home::HA_PORT) {
+                Some(url) => {
+                    if let Err(e) = home::open_url(&url) {
+                        push_log(&ui, format!("Home Assistant: {e}"));
+                    }
+                }
+                None => push_log(&ui, "Home Assistant: no address (see MEATHANDLER_HA_PORT in .env)".into()),
             }
         }
     });
@@ -138,6 +147,10 @@ pub fn run() -> Result<(), slint::PlatformError> {
     // `MEATHANDLER_PASS` fill in the MeatHandler login. `MEATPI_CONNECT=1`
     // connects on launch instead of waiting for a click.
     let enabled = |key: &str| std::env::var(key).is_ok_and(|v| v != "0");
+
+    // The default MeatHandler URL comes from .env at build time (build.rs),
+    // so no real address is committed. Empty when unset.
+    ui.set_remote_url(env!("MEATPI_BUILD_MEATHANDLER_URL").into());
 
     // A login saved by an earlier run means we can connect straight away.
     let saved = secrets::load();

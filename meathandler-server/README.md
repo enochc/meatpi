@@ -1,10 +1,14 @@
 # meathandler-server
 
 Receives periodic telemetry from the WiCAN Pro in the car and keeps it on the
-MeatHandler Raspberry Pi (10.43.1.57).
+MeatHandler Raspberry Pi.
 
-- `POST /api/wican` (HTTPS :8443, bearer token): what the dongle calls
-- `GET /` (HTTP :8080): live dashboard
+Real addresses and ports never go in this repo. They live in the Pi's
+`/etc/meathandler/env` and in your local `.env` (see `../.env.example`);
+below, `<pi-ip>`, `<public-host>` and the `*_ADDR` names stand for them.
+
+- `POST /api/wican` (HTTPS on `MH_HTTPS_ADDR`, bearer token): what the dongle calls
+- `GET /` (HTTP on `MH_HTTP_ADDR`): live dashboard
 - `GET /api/latest`: newest value of every PID plus last-seen time
 - `GET /api/history?key=SOC&hours=24`: time series for one PID
 - `GET /api/device`: the dongle's boot-time status/config, secrets redacted
@@ -40,7 +44,7 @@ The first install creates a private CA and server cert in
 `/etc/meathandler/certs` and a random token in `/etc/meathandler/env`.
 Re-running keeps both, so the dongle config stays valid.
 
-The server cert is issued for 10.43.1.57. Give the Pi a DHCP reservation, or
+The server cert is issued for the Pi's LAN IP. Give the Pi a DHCP reservation, or
 re-run `gen-certs.sh <new-ip> /etc/meathandler/certs` if it moves (the CA is
 reused, so no new upload to the dongle is needed).
 
@@ -50,7 +54,7 @@ The WiCAN only posts to `https://` URLs, so it must trust the local CA:
 
 1. Upload `/etc/meathandler/certs/ca.crt` as a custom cert set.
 2. Automate page: Grouping = Enable.
-3. Add destination: type HTTPS, URL `https://10.43.1.57:8443/api/wican`,
+3. Add destination: type HTTPS, URL `https://<pi-ip>:<https-port>/api/wican`,
    Auth = Bearer Token (value of `MH_TOKEN`), Cert Set = the custom set,
    cycle 10000 ms, Enabled. Submit and reboot the dongle.
 
@@ -58,15 +62,15 @@ The WiCAN only posts to `https://` URLs, so it must trust the local CA:
 
 The HTTPS port serves two certificates, picked by the name the client asks for:
 
-- `meathandler.ddns.net`: the No-IP Vital Encrypt cert (`/etc/meathandler/certs/public.crt`),
+- `MH_PUBLIC_HOST` (the No-IP hostname): the No-IP Vital Encrypt cert (`/etc/meathandler/certs/public.crt`),
   trusted by the WiCAN's default cert set and by browsers. Expires 2027-06-07.
   To renew, replace the PEM chain in `~/meathandler-ssl` (keep only one `.pem`
   there) and re-run `sudo ./install.sh`, which copies it in on every run.
-- Anything else (e.g. `https://10.43.1.57:8443`): the local-CA cert.
+- Anything else (e.g. `https://<pi-ip>:<https-port>`): the local-CA cert.
 
 The dashboard and read API use HTTP Basic auth (`MH_DASH_USER` / `MH_DASH_PASS`
-in `/etc/meathandler/env`). Only port-forward 8443; keep 8080 on the LAN since
-it is plain HTTP.
+in `/etc/meathandler/env`). Only port-forward the HTTPS port; keep the HTTP port
+on the LAN since it is plain HTTP.
 
 ## 12 V battery alerts
 
@@ -120,15 +124,15 @@ Logs: `journalctl -u meathandler -f`
 
 ## Home Assistant from outside
 
-With `MH_HA_UPSTREAM` set (the installer defaults it to `10.43.1.77:80`),
-the server also listens on `MH_HA_ADDR` (default `:8444`) and forwards that
-port to Home Assistant over the LAN, using the same certificates as `:8443`.
+With `MH_HA_UPSTREAM` set (`<home-assistant-host>:<port>`), the server also
+listens on `MH_HA_ADDR` and forwards that port to Home Assistant over the LAN,
+using the same certificates as the main HTTPS port.
 The dashboard header has a **Home** link to it.
 
-- Router: forward TCP 8444 to 10.43.1.57:8444, next to the existing 8443.
+- Router: forward the `MH_HA_ADDR` port to the Pi, next to the existing HTTPS port.
 - Home Assistant does its own login on that port. Turn on two-factor
   authentication for every Home Assistant user.
-- Home Assistant sees every remote client as 10.43.1.57, so no
+- Home Assistant sees every remote client as the Pi's IP, so no
   `trusted_proxies` entry is needed. Leave `ip_ban_enabled` off, or one bad
   login would ban the proxy and lock everyone out.
 
@@ -139,7 +143,7 @@ which builds the model's device list from its own database (names, aliases
 and rooms set in its app). To hand voice to it, add to `/etc/meathandler/env`:
 
 ```
-MH_ARBITRATOR_URL=http://127.0.0.1:8095
+MH_ARBITRATOR_URL=http://127.0.0.1:<port>   # Arbitrator's ARB_LISTEN
 MH_ARBITRATOR_TOKEN=<token from `arbitrator client add meathandler`>
 ```
 

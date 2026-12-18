@@ -10,7 +10,7 @@ Real output from the car:
 
 ```
 ┌─────────────────────────────────────────────────────────┐
-│ MeatPi Dashboard               ● Live · 10.43.1.39:35000│
+│ MeatPi Dashboard             ● Live · 192.168.0.10:35000│
 │ Kia EV6 (2024)                                          │
 ├──────────────────────┬──────────────────────────────────┤
 │                      │  Pack voltage    Pack current    │
@@ -38,7 +38,9 @@ MEATHANDLER_PASS=... MEATPI_CONNECT=1 cargo run
 
 The dongle runs in **AutoPID** mode and pushes its readings to the MeatHandler
 server (`meathandler-server/`), and the app reads them from
-`https://meathandler.ddns.net:8443/api/latest`. That works at home or away.
+MeatHandler's `/api/latest` at its public HTTPS address (`MEATHANDLER_URL`
+in your local `.env`, copied from `.env.example`; real addresses are never
+committed). That works at home or away.
 Use the MeatHandler login (`MH_DASH_USER` / `MH_DASH_PASS` on the Pi), and use
 the hostname rather than the Pi's IP, since only the hostname has the public
 certificate. Without a terminal, type the password into the app.
@@ -51,8 +53,9 @@ the ciphertext in app-private storage (`src/secrets/`). **Forget login**
 removes it, and a login the server rejects is dropped automatically.
 
 Talking to the dongle directly (untick **MeatHandler**, or `MEATPI_DIRECT=1`)
-needs it switched back to **ELM327** protocol mode, at `10.43.1.39:35000` in
-station mode or `192.168.0.10` in access-point mode. The console pane only
+needs it switched back to **ELM327** protocol mode, at its DHCP address
+(`MEATPI_HOST`) on port 35000 in station mode or `192.168.0.10` in access-point
+mode. The console pane only
 works in this mode.
 
 Useful env vars: `MEATHANDLER_URL` / `MEATHANDLER_USER` / `MEATHANDLER_PASS`
@@ -70,7 +73,7 @@ To dump raw frames and decoded values without the UI — this is the tool for
 checking byte offsets:
 
 ```bash
-cargo run -p meatpi-core --example probe -- 10.43.1.39:35000
+cargo run -p meatpi-core --example probe -- "$MEATPI_HOST:35000"
 ```
 
 ## How it connects

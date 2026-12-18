@@ -16,13 +16,17 @@
 # /etc/meathandler/env, adds any new settings, and restarts the service.
 #
 # Override the target with MH_HOST (default enoch@MeatHandler.local).
+# Real addresses and ports come from the repo's gitignored .env (.env.example).
 set -euo pipefail
 
-HOST="${MH_HOST:-enoch@MeatHandler.local}"
 TARGET=armv7-unknown-linux-gnueabihf
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SERVER="$ROOT/meathandler-server"
-LAN_IP=10.43.1.57
+if [ -f "$ROOT/.env" ]; then set -a; . "$ROOT/.env"; set +a; fi
+HOST="${MH_HOST:-enoch@MeatHandler.local}"
+: "${MH_LAN_IP:?Set MH_LAN_IP (the Pi's LAN address) in .env}"
+: "${MH_HTTP_ADDR:?Set MH_HTTP_ADDR (e.g. 0.0.0.0:<port>) in .env}"
+HEALTH="http://$MH_LAN_IP:${MH_HTTP_ADDR##*:}/healthz"
 
 tests=1
 web=0
@@ -33,7 +37,7 @@ for arg in "$@"; do
     --web) web=1 ;;
     --restart) mode=restart ;;
     --logs) mode=logs ;;
-    -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "Unknown option: $arg (try --help)" >&2; exit 2 ;;
   esac
 done
@@ -44,13 +48,13 @@ step() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
 check() {
   step "Waiting for the service"
   for _ in $(seq 20); do
-    if curl -sf -m 2 "http://$LAN_IP:8080/healthz" >/dev/null 2>&1; then
-      echo "Up: http://$LAN_IP:8080/healthz answers."
+    if curl -sf -m 2 "$HEALTH" >/dev/null 2>&1; then
+      echo "Up: $HEALTH answers."
       return 0
     fi
     sleep 1
   done
-  echo "No answer from http://$LAN_IP:8080/healthz after 20 s. Check the log below." >&2
+  echo "No answer from $HEALTH after 20 s. Check the log below." >&2
   return 1
 }
 
@@ -102,7 +106,9 @@ fi
 
 step "Installing and restarting (sudo asks for your password)"
 # SEND_TEST=0: no ntfy test notification on every deploy.
-ssh -t "$HOST" 'cd ~/meathandler-install && chmod +x install.sh gen-certs.sh && sudo SEND_TEST=0 ./install.sh'
+ssh -t "$HOST" "cd ~/meathandler-install && chmod +x install.sh gen-certs.sh && sudo SEND_TEST=0 \
+  MH_PUBLIC_HOST='${MH_PUBLIC_HOST:-}' MH_HTTP_ADDR='${MH_HTTP_ADDR:-}' MH_HTTPS_ADDR='${MH_HTTPS_ADDR:-}' \
+  MH_HA_UPSTREAM='${MH_HA_UPSTREAM:-}' MH_HA_ADDR='${MH_HA_ADDR:-}' MH_LLM_URL='${MH_LLM_URL:-}' ./install.sh"
 
 check
 echo

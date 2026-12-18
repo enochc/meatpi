@@ -70,7 +70,9 @@ echo "python: ${PY:-none}"; ${PY:-python3} -c 'import bleak,sys; print("bleak", 
 journalctl -u homevoice-ble -n 20 --no-pager 2>&1
 echo "-- meathandler"
 echo "meathandler: $(systemctl is-active meathandler)  binary: $(ls -l --time-style=+%F_%T $(systemctl show -p ExecStart --value meathandler | sed 's/.*path=\([^ ;]*\).*/\1/') 2>/dev/null | awk '{print $6}')"
-echo "presence API:"; curl -s -m 5 -w '  [HTTP %{http_code}]\n' -H "Authorization: Bearer $MT" http://127.0.0.1:8080/api/voice/presence
+# MeatHandler's plain HTTP port comes from its own settings on the Pi.
+MP=$(grep -E '^MH_HTTP_ADDR=' /etc/meathandler/env 2>/dev/null | cut -d= -f2- | tr -d '"' | sed 's/.*://')
+echo "presence API:"; curl -s -m 5 -w '  [HTTP %{http_code}]\n' -H "Authorization: Bearer $MT" "http://127.0.0.1:$MP/api/voice/presence"
 ls -l /var/lib/meathandler/presence-beacons.json 2>/dev/null && cat /var/lib/meathandler/presence-beacons.json
 journalctl -u meathandler --since -3h --no-pager | grep -iE 'presence|homevoice_room' | tail -10
 echo "-- 15 s live scan with the service stopped (HomeVoice phones show as [HomeVoice phone])"
@@ -80,7 +82,7 @@ timeout 30 ${PY:-python3} /usr/local/bin/homevoice-ble-scanner.py --discover 15 
 echo "-- restarting scanner with the current code, then 25 s of reports"
 systemctl restart homevoice-ble; sleep 25
 journalctl -u homevoice-ble --since -30s --no-pager | tail -8
-curl -s -m 5 -w '  [HTTP %{http_code}]\n' -H "Authorization: Bearer $MT" http://127.0.0.1:8080/api/voice/presence
+curl -s -m 5 -w '  [HTTP %{http_code}]\n' -H "Authorization: Bearer $MT" "http://127.0.0.1:$MP/api/voice/presence"
 PI
 scp -q "$REMOTE" "$HOST:/tmp/hv-ble-check.sh" && scp -q "$ROOT/$HV/pi-ble/ble_scanner.py" "$HOST:/tmp/hv-ble_scanner.py" \
   && ssh -t "$HOST" 'sudo HOME_PIBLE=/tmp bash -c "cp /tmp/hv-ble_scanner.py /tmp/ble_scanner.py; bash /tmp/hv-ble-check.sh; rm -f /tmp/hv-ble-check.sh /tmp/hv-ble_scanner.py /tmp/ble_scanner.py"'

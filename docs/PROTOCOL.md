@@ -142,7 +142,7 @@ caution applies to any car you point this at.
 Use the probe, with the car awake:
 
 ```bash
-cargo run -p meatpi-core --example probe -- 10.43.1.39:35000
+cargo run -p meatpi-core --example probe -- "$MEATPI_HOST:35000"
 ```
 
 It prints the adapter identity, the raw hex for every request, and the decoded

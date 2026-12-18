@@ -1,7 +1,7 @@
 //! Forwarding to Home Arbitrator, the service that now owns the home's
 //! database and the voice pipeline (github.com/enochc/HomeArbitrator).
 //!
-//! Off unless `MH_ARBITRATOR_URL` is set (e.g. `http://127.0.0.1:8095`). Then:
+//! Off unless `MH_ARBITRATOR_URL` is set (e.g. `http://127.0.0.1:<port>`). Then:
 //!
 //! - `/v1/*` is forwarded as-is, so Arbitrator's own clients reach it through
 //!   MeatHandler's TLS with their own Arbitrator tokens.

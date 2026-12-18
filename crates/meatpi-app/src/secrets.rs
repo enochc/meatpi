@@ -128,7 +128,7 @@ mod tests {
     #[test]
     fn round_trips_including_awkward_passwords() {
         let login = Login {
-            url: "https://meathandler.ddns.net:8443".into(),
+            url: "https://mh.example.net:9443".into(),
             user: "enoch".into(),
             pass: "p@ss\nword:with:colons".into(),
         };

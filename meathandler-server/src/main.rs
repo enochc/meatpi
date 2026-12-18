@@ -5,11 +5,14 @@
 //! every later POST carries only `autopid_data` (flat name -> value map).
 //!
 //! Two listeners share one router:
-//! - HTTPS (default :8443) for the dongle, which refuses plain http:// URLs.
-//! - HTTP  (default :8080) for the LAN dashboard and curl testing.
+//! - HTTPS (`MH_HTTPS_ADDR`) for the dongle, which refuses plain http:// URLs.
+//! - HTTP  (`MH_HTTP_ADDR`) for the LAN dashboard and curl testing.
 //!
-//! With `MH_HA_UPSTREAM` set (e.g. 10.43.1.77:80), a third HTTPS port
-//! (`MH_HA_ADDR`, default :8444) forwards to Home Assistant (see ha_proxy.rs).
+//! With `MH_HA_UPSTREAM` set (`<home-assistant-host>:<port>`), a third HTTPS
+//! port (`MH_HA_ADDR`) forwards to Home Assistant (see ha_proxy.rs).
+//!
+//! Addresses and ports have no built-in defaults: they live only in the
+//! Pi's `/etc/meathandler/env`, never in the repo.
 //!
 //! With `MH_VOICE_TOKEN` set, `POST /api/voice` takes spoken commands from the
 //! phone app and runs them through the EVK's LLM and Home Assistant (voice.rs),
@@ -20,7 +23,7 @@
 //! API need HTTP Basic auth when `MH_DASH_PASS` is set.
 //!
 //! TLS picks a certificate by SNI: clients asking for `MH_PUBLIC_HOST`
-//! (meathandler.ddns.net) get the public No-IP certificate; anything else,
+//! (the No-IP hostname) get the public No-IP certificate; anything else,
 //! including connections straight to the LAN IP, gets the local-CA one.
 
 use std::{
@@ -155,6 +158,14 @@ fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
 }
 
+/// A listen address that must come from the environment, e.g.
+/// `MH_HTTP_ADDR=0.0.0.0:<port>`. No defaults, so no real port is committed.
+fn env_addr(key: &str) -> anyhow::Result<SocketAddr> {
+    let v = std::env::var(key).unwrap_or_default();
+    anyhow::ensure!(!v.trim().is_empty(), "{key} is not set (e.g. {key}=0.0.0.0:<port>)");
+    v.trim().parse().map_err(|e| anyhow::anyhow!("{key}={v}: {e}"))
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -210,8 +221,18 @@ async fn main() -> anyhow::Result<()> {
         .layer(tower_http::compression::CompressionLayer::new())
         .service(tower_http::services::ServeDir::new(&web_dir));
 
+    // The Home link needs the Home Assistant proxy's port, which only the
+    // env file knows. Empty (link hidden) when the proxy is off.
+    let ha_port = std::env::var("MH_HA_UPSTREAM")
+        .ok()
+        .filter(|u| !u.trim().is_empty())
+        .and_then(|_| std::env::var("MH_HA_ADDR").ok())
+        .and_then(|a| a.rsplit_once(':').map(|(_, p)| p.trim().to_string()))
+        .unwrap_or_default();
+    let dashboard: &'static str = Box::leak(DASHBOARD.replace("__MH_HA_PORT__", &ha_port).into_boxed_str());
+
     let reads = Router::new()
-        .route("/", get(|| async { ([(axum::http::header::CACHE_CONTROL, "no-cache")], Html(DASHBOARD)) }))
+        .route("/", get(move || async move { ([(axum::http::header::CACHE_CONTROL, "no-cache")], Html(dashboard)) }))
         .route("/api/latest", get(latest))
         .route("/api/history", get(history))
         .route("/api/device", get(device))
@@ -237,12 +258,12 @@ async fn main() -> anyhow::Result<()> {
         None => app,
     };
 
-    let http_addr: SocketAddr = env_or("MH_HTTP_ADDR", "0.0.0.0:8080").parse()?;
-    let https_addr: SocketAddr = env_or("MH_HTTPS_ADDR", "0.0.0.0:8443").parse()?;
+    let http_addr: SocketAddr = env_addr("MH_HTTP_ADDR")?;
+    let https_addr: SocketAddr = env_addr("MH_HTTPS_ADDR")?;
     let tls = axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(tls_config()?));
 
     if let Some(upstream) = std::env::var("MH_HA_UPSTREAM").ok().filter(|u| !u.trim().is_empty()) {
-        let ha_addr: SocketAddr = env_or("MH_HA_ADDR", "0.0.0.0:8444").parse()?;
+        let ha_addr: SocketAddr = env_addr("MH_HA_ADDR")?;
         // Bytes are piped straight to Home Assistant, which only speaks HTTP/1.1.
         let mut ha_tls = tls_config()?;
         ha_tls.alpn_protocols = vec![b"http/1.1".to_vec()];
@@ -296,7 +317,8 @@ fn tls_config() -> anyhow::Result<ServerConfig> {
     )?;
     let public = match (std::env::var("MH_PUBLIC_CERT"), std::env::var("MH_PUBLIC_KEY")) {
         (Ok(c), Ok(k)) if !c.is_empty() && !k.is_empty() => {
-            let host = env_or("MH_PUBLIC_HOST", "meathandler.ddns.net");
+            let host = std::env::var("MH_PUBLIC_HOST").unwrap_or_default();
+            anyhow::ensure!(!host.trim().is_empty(), "MH_PUBLIC_CERT is set but MH_PUBLIC_HOST is not");
             tracing::info!(%host, "public certificate loaded");
             Some((host, load_certified_key(&c, &k)?))
         }
@@ -547,7 +569,7 @@ mod tests {
         let boot = json!({
             "autopid_data": { "SOC": 81.5, "SPEED": 0 },
             "config": { "SOC": { "class": "battery", "unit": "%" } },
-            "status": { "device_id": "14c19fd9573d", "sta_pass": "hunter2", "sta_ip": "10.43.1.39" }
+            "status": { "device_id": "0123456789ab", "sta_pass": "hunter2", "sta_ip": "192.0.2.39" }
         });
         assert_eq!(store(&mut db, &boot, 10, true).unwrap(), 2);
         assert_eq!(store(&mut db, &json!({ "autopid_data": { "SOC": 81.0 } }), 10, true).unwrap(), 1);
@@ -559,6 +581,6 @@ mod tests {
         let n: i64 = db.query_row("SELECT COUNT(*) FROM samples WHERE key = 'SOC'", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 2);
         let status: String = db.query_row("SELECT status FROM device", [], |r| r.get(0)).unwrap();
-        assert!(status.contains("10.43.1.39") && !status.contains("hunter2"));
+        assert!(status.contains("192.0.2.39") && !status.contains("hunter2"));
     }
 }

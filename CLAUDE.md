@@ -12,11 +12,13 @@ MEATPI_CONNECT=1 cargo run    # connect on launch instead of clicking
 cargo test                    # unit + simulator round-trip tests
 
 # Raw frames + decoded values, no UI. Use this to check byte offsets.
-cargo run -p meatpi-core --example probe -- 10.43.1.39:35000
+cargo run -p meatpi-core --example probe -- "$MEATPI_HOST:35000"
 cargo run -p meatpi-core --example probe -- --sim
 ```
 
-The dongle lives at `10.43.1.39` (station mode on the home network). It now
+The dongle lives at `$MEATPI_HOST` (station mode on the home network; real
+addresses and ports are only in the gitignored `.env`, never in committed
+files: see `.env.example`). It now
 runs in **AutoPID** protocol mode and pushes to MeatHandler
 (`meathandler-server/`, a separate crate), so its ELM327 socket on 35000 is
 closed. The app reads from MeatHandler by default via `meatpi-core::remote`

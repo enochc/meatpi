@@ -33,7 +33,7 @@
   <nav>
     <a href="#values" data-tab="values">Values</a>
     <a href="#dashboard" data-tab="dashboard">Dashboard</a>
-    <a id="ha-link" href="https://meathandler.ddns.net:8444/" target="_blank" rel="noopener">Home</a>
+    <a id="ha-link" href="#" target="_blank" rel="noopener" hidden>Home</a>
   </nav>
 </header>
 <main id="tiles" data-panel="values"><div class="empty">Waiting for the first update from the car.</div></main>
@@ -56,8 +56,14 @@ function placeApp() {
   const h = document.querySelector("header").getBoundingClientRect().height;
   document.documentElement.style.setProperty("--header-h", h + "px");
 }
-// Home Assistant is on :8444 of whatever host served this page.
-document.getElementById("ha-link").href = `https://${location.hostname}:8444/`;
+// Home Assistant is on MH_HA_ADDR's port of whatever host served this page.
+// The server fills the port in, or leaves it empty when the proxy is off.
+const haPort = "__MH_HA_PORT__";
+if (haPort && !haPort.startsWith("__")) {
+  const ha = document.getElementById("ha-link");
+  ha.href = `https://${location.hostname}:${haPort}/`;
+  ha.hidden = false;
+}
 window.addEventListener("hashchange", () => showTab(location.hash.slice(1)));
 window.addEventListener("resize", placeApp);
 placeApp();

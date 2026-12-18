@@ -1,7 +1,7 @@
-//! HTTPS front for Home Assistant on its own port (default :8444).
+//! HTTPS front for Home Assistant on its own port (`MH_HA_ADDR`).
 //!
-//! TLS ends here with the same certificates as :8443 (the No-IP cert for
-//! meathandler.ddns.net, the local-CA cert by IP). The decrypted bytes are then
+//! TLS ends here with the same certificates as the main HTTPS port (the No-IP
+//! cert for `MH_PUBLIC_HOST`, the local-CA cert by IP). The decrypted bytes are then
 //! piped as-is to Home Assistant's plain HTTP port on the LAN, so HTTP and the
 //! frontend's websocket both pass through untouched. Home Assistant does its
 //! own login; this port adds no auth of its own.
