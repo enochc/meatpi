@@ -118,7 +118,7 @@ pub struct Voice {
     /** BLE room presence from Pi scanners (see presence.rs). */
     pub(crate) presence: crate::presence::Presence,
     /** Home Arbitrator, when voice is handed to it (MH_ARBITRATOR_URL and MH_ARBITRATOR_TOKEN). */
-    arbitrator: Option<Arbitrator>,
+    pub(crate) arbitrator: Option<Arbitrator>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

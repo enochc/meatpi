@@ -149,6 +149,10 @@ async fn pass_through(
     let auth = get(header::AUTHORIZATION).unwrap_or_default();
     let content_type = get(header::CONTENT_TYPE);
     let if_none_match = get(header::IF_NONE_MATCH);
+    // A room or floor edit from the app: room presence reloads floors on the next walk.
+    if method != Method::GET && (uri.path().starts_with("/v1/rooms/") || uri.path().starts_with("/v1/floors")) {
+        crate::presence::FLOORS_EDITED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     forward(move || {
         let mut extra: Vec<(&str, &str)> = Vec::new();
         if let Some(c) = &content_type {

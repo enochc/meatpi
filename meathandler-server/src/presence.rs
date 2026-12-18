@@ -9,6 +9,26 @@
 //! indefinitely until another room's scanner hears them OR Home Assistant's
 //! `person.*` entity reports them away from `"home"` (or their phone reports
 //! leaving home Wi-Fi).
+//!
+//! Motion gate: the phone app reports whether it is moving (steps or
+//! significant motion) with `POST /api/voice/presence/motion`. While the phone
+//! says it is still, its room never changes, so small signal swings between two
+//! nearby scanners can't flip it back and forth. While it is moving, the usual
+//! quick switch applies. A phone that never reports motion (older app, no
+//! step sensor) keeps the plain signal-strength behaviour.
+//!
+//! Floor gate: phones with a barometer also report how far they have climbed
+//! (`climb_m`, from air pressure) since they started walking. With each room's
+//! floor known (Home Arbitrator, else Home Assistant areas, or
+//! `MH_ROOM_FLOORS`), a walking phone that hasn't taken the stairs only moves
+//! between rooms on its floor, and one that has only moves to a room on
+//! another floor: above it after climbing, below it after going down, when
+//! the floors' levels are known.
+//!
+//! Neither gate can trap a phone in the wrong room: a room that beats the
+//! current one by [OVERRIDE_DB] (or is heard while the current room isn't) for
+//! [OVERRIDE_FOR] wins anyway, and `POST /api/voice/presence/here` sets the
+//! room by hand and restarts the stairs count from there.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -53,6 +73,53 @@ const MAX_BEACONS: usize = 64;
 const MAX_SCANNERS: usize = 32;
 /// Recent room changes kept for `?all=1`.
 const MAX_CHANGES: usize = 30;
+/// A "moving" report counts for this long. The app repeats it about once a
+/// minute while the person keeps walking and sends "still" when they stop, so
+/// this only matters when that "still" report is lost.
+const MOVING_EXPIRES: Duration = Duration::from_secs(150);
+/// Climbing at least this far (in metres, either way) counts as taking the
+/// stairs. A storey is about 3 m; the phone may miss the first steps.
+const FLOOR_CHANGE_M: f64 = 1.8;
+/// A room this much louder than the current one (or heard at all while the
+/// current room isn't) for [OVERRIDE_FOR] wins even past the motion and floor
+/// gates, so a wrong room or floor corrects itself. Far above the few dB of
+/// noise that used to flip rooms.
+const OVERRIDE_DB: f64 = 12.0;
+const OVERRIDE_FOR: Duration = Duration::from_secs(20);
+/// Room floors are fetched again after this long (or after an edit passes
+/// through to Arbitrator), and only when a phone reports motion, so an idle
+/// house sends no requests.
+const FLOORS_MAX_AGE: Duration = Duration::from_secs(3600);
+/// Rooms whose floor is remembered (scanner room names plus HA area names/ids).
+const MAX_FLOOR_ROOMS: usize = 128;
+
+/// Set when a room or floor edit passes through `/v1` to Arbitrator, so the
+/// next walk loads the new floors.
+pub static FLOORS_EDITED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The floor a room is on: an id to compare, and its level (0 ground, 1 up,
+/// -1 basement) when the source knows it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FloorInfo {
+    pub id: String,
+    pub level: Option<i64>,
+}
+
+/// What the phone last said about its own motion.
+#[derive(Debug, Clone, Copy)]
+struct Motion {
+    moving: bool,
+    at: Instant,
+    /// Metres climbed since the phone started walking (barometer), if it has one.
+    climb: Option<f64>,
+}
+
+impl Motion {
+    /// The room may change: the phone is moving, or said so recently enough.
+    fn allows_switch(&self, now: Instant) -> bool {
+        self.moving && now.saturating_duration_since(self.at) <= MOVING_EXPIRES
+    }
+}
 
 /// The last report one scanner sent, so a scanner that never reports stands out.
 #[derive(Debug, Clone)]
@@ -84,6 +151,13 @@ struct BeaconTracker {
     current: Option<String>,
     pending: Option<(String, Instant)>,
     last_any: Option<Instant>,
+    /// `None` until the phone reports motion; then room changes need it moving.
+    motion: Option<Motion>,
+    /// The phone's climb when it entered its current room (0 at walk start), so
+    /// stairs are measured from the floor it is on now.
+    climb_at_room: f64,
+    /// A room far louder than the current one, and since when (see [OVERRIDE_DB]).
+    overriding: Option<(String, Instant)>,
 }
 
 #[derive(Debug, Default)]
@@ -93,6 +167,11 @@ struct StateInner {
     names: HashMap<String, String>,
     /// scanner room -> its last report. Not persisted.
     scanners: HashMap<String, ScannerStat>,
+    /// Lower-case room name -> its floor, and when it was loaded.
+    floors: HashMap<String, FloorInfo>,
+    floors_at: Option<Instant>,
+    /// Arbitrator's ETag for `/v1/home`, so an unchanged home costs a 304.
+    floors_etag: Option<String>,
     /// Recent room changes, oldest first. Not persisted.
     changes: VecDeque<Change>,
 }
@@ -152,6 +231,9 @@ impl Presence {
                     current: Some(rm),
                     pending: None,
                     last_any: None,
+                    motion: None,
+                    climb_at_room: 0.0,
+                    overriding: None,
                 },
             );
         }
@@ -181,6 +263,7 @@ impl Presence {
             return None;
         }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = &mut *st;
         let prev_name = st.names.get(&b).cloned();
         if p.is_empty() {
             st.names.remove(&b);
@@ -188,13 +271,13 @@ impl Presence {
             st.names.insert(b.clone(), p.chars().take(40).collect());
         }
         if st.names.get(&b) != prev_name.as_ref() {
-            self.persist(&st);
+            self.persist(st);
         }
         let now = Instant::now();
-        let (room, _, scanners) = Self::resolve_beacon(st.beacons.entry(b.clone()).or_default(), now);
+        let (room, _, scanners) = Self::resolve_beacon(st.beacons.entry(b.clone()).or_default(), &st.floors, now);
         let person_opt = st.names.get(&b).cloned();
-        let others_in_room = Self::others_in_room(&mut st, &b, room.as_deref(), now);
-        let occupants = Self::occupants(&mut st, now);
+        let others_in_room = Self::others_in_room(st, &b, room.as_deref(), now);
+        let occupants = Self::occupants(st, now);
         Some(Update {
             beacon: b,
             person: person_opt,
@@ -210,6 +293,7 @@ impl Presence {
     pub fn record_at(&self, beacon: &str, room: &str, rssi: f64, offset: f64, now: Instant) -> Update {
         let b = norm_beacon(beacon);
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let st = &mut *st;
         if !st.beacons.contains_key(&b) && st.beacons.len() >= MAX_BEACONS {
             if let Some(evict) = st
                 .beacons
@@ -247,16 +331,16 @@ impl Presence {
             entry.seen = now;
             tracker.last_any = Some(now);
         }
-        let (resolved_room, changed, scanners) = Self::resolve_beacon(tracker, now);
+        let (resolved_room, changed, scanners) = Self::resolve_beacon(tracker, &st.floors, now);
         if resolved_room != before {
-            Self::log_change(&mut st, now, &b, before, resolved_room.clone());
+            Self::log_change(st, now, &b, before, resolved_room.clone());
         }
         if changed {
-            self.persist(&st);
+            self.persist(st);
         }
         let person = st.names.get(&b).cloned();
-        let others_in_room = Self::others_in_room(&mut st, &b, resolved_room.as_deref(), now);
-        let occupants = Self::occupants(&mut st, now);
+        let others_in_room = Self::others_in_room(st, &b, resolved_room.as_deref(), now);
+        let occupants = Self::occupants(st, now);
         Update {
             beacon: b,
             person,
@@ -266,6 +350,69 @@ impl Presence {
             occupants,
             others_in_room,
         }
+    }
+
+    /// Record whether `beacon`'s phone is moving. `None` means the phone can't
+    /// tell (no step sensor or no permission): back to signal strength alone.
+    /// Returns true when that is a change from what it last said.
+    pub fn set_motion_at(&self, beacon: &str, moving: Option<bool>, climb: Option<f64>, now: Instant) -> bool {
+        let b = norm_beacon(beacon);
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if !st.beacons.contains_key(&b) && st.beacons.len() >= MAX_BEACONS {
+            // Only phones the scanners already hear (or named ones) are tracked.
+            if !st.names.contains_key(&b) {
+                return false;
+            }
+        }
+        let t = st.beacons.entry(b).or_default();
+        let before = t.motion.map(|m| m.moving);
+        let was_moving = t.motion.is_some_and(|m| m.allows_switch(now));
+        let climb = climb.filter(|c| c.is_finite() && c.abs() < 100.0);
+        t.motion = moving.map(|moving| Motion { moving, at: now, climb });
+        if moving == Some(true) && !was_moving {
+            // A new walk: the phone measures its climb from here.
+            t.climb_at_room = climb.unwrap_or(0.0);
+        }
+        if moving == Some(false) {
+            t.pending = None;
+        }
+        before != moving
+    }
+
+    /// Replace the room -> floor map (names matched without case).
+    pub fn set_floors(&self, floors: HashMap<String, FloorInfo>, now: Instant) {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.floors = floors
+            .into_iter()
+            .filter(|(r, f)| !r.trim().is_empty() && !f.id.trim().is_empty())
+            .take(MAX_FLOOR_ROOMS)
+            .map(|(r, f)| (r.trim().to_lowercase(), f))
+            .collect();
+        st.floors_at = Some(now);
+    }
+
+    /// True when the room floors were never loaded, are over an hour old, or
+    /// were edited in Arbitrator since.
+    pub fn floors_stale(&self, now: Instant) -> bool {
+        if FLOORS_EDITED.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            return true;
+        }
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.floors_at.is_none_or(|t| now.saturating_duration_since(t) > FLOORS_MAX_AGE)
+    }
+
+    fn floors_etag(&self) -> Option<String> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).floors_etag.clone()
+    }
+
+    fn set_floors_etag(&self, etag: Option<String>) {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).floors_etag = etag;
+    }
+
+    /// Mark the floors as just checked without changing them (a failed fetch
+    /// shouldn't be retried on every motion report).
+    pub fn touch_floors(&self, now: Instant) {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).floors_at = Some(now);
     }
 
     /// Mark `beacon` as away (called when Home Assistant `person.*` leaves home
@@ -356,9 +503,10 @@ impl Presence {
     /// Current resolved room for a specific `beacon` (or most recently seen beacon when `None`).
     pub fn room_for_at(&self, beacon: Option<&str>, now: Instant) -> Option<String> {
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let st = &mut *st;
         if let Some(b) = beacon.map(norm_beacon).filter(|s| !s.is_empty()) {
             let t = st.beacons.get_mut(&b)?;
-            return Self::resolve_beacon(t, now).0;
+            return Self::resolve_beacon(t, &st.floors, now).0;
         }
         let latest_key = st
             .beacons
@@ -367,7 +515,7 @@ impl Presence {
             .max_by_key(|(_, ts)| *ts)
             .map(|(k, _)| k)?;
         let t = st.beacons.get_mut(&latest_key)?;
-        Self::resolve_beacon(t, now).0
+        Self::resolve_beacon(t, &st.floors, now).0
     }
 
     pub fn room_for(&self, beacon: Option<&str>) -> Option<String> {
@@ -378,7 +526,8 @@ impl Presence {
     pub fn snapshot(&self, beacon: Option<&str>) -> Value {
         let now = Instant::now();
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let occupants = Self::occupants(&mut st, now);
+        let st = &mut *st;
+        let occupants = Self::occupants(st, now);
         let target_key = beacon
             .map(norm_beacon)
             .filter(|s| !s.is_empty())
@@ -390,9 +539,9 @@ impl Presence {
                     .map(|(k, _)| k)
             });
 
-        let (room, scanners, person) = match target_key.as_ref().and_then(|k| st.beacons.get_mut(k).map(|t| (k.clone(), t))) {
+        let (room, scanners, person, motion) = match target_key.as_ref().and_then(|k| st.beacons.get_mut(k).map(|t| (k.clone(), t))) {
             Some((k, t)) => {
-                let (rm, _, _) = Self::resolve_beacon(t, now);
+                let (rm, _, _) = Self::resolve_beacon(t, &st.floors, now);
                 let sc: serde_json::Map<String, Value> = t
                     .rooms
                     .iter()
@@ -408,9 +557,10 @@ impl Presence {
                         )
                     })
                     .collect();
-                (rm, sc, st.names.get(&k).cloned())
+                let motion = motion_json(t.motion, now);
+                (rm, sc, st.names.get(&k).cloned(), motion)
             }
-            None => (None, serde_json::Map::new(), target_key.as_ref().and_then(|k| st.names.get(k).cloned())),
+            None => (None, serde_json::Map::new(), target_key.as_ref().and_then(|k| st.names.get(k).cloned()), Value::Null),
         };
 
         json!({
@@ -420,6 +570,7 @@ impl Presence {
             "entity_id": person.as_deref().map(person_entity_id).unwrap_or_else(|| self.entity_id.clone()),
             "scanners": scanners,
             "occupants": occupants,
+            "motion": motion,
         })
     }
 
@@ -432,13 +583,14 @@ impl Presence {
 
     fn people_at(&self, now: Instant) -> Value {
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let st = &mut *st;
         let mut keys: Vec<String> = st.beacons.keys().cloned().collect();
         keys.sort();
         let mut people = Vec::with_capacity(keys.len());
         for k in keys {
             let person = st.names.get(&k).cloned();
             let Some(t) = st.beacons.get_mut(&k) else { continue };
-            let room = Self::resolve_beacon(t, now).0;
+            let room = Self::resolve_beacon(t, &st.floors, now).0;
             let mut scanners: Vec<(String, f64, u64)> = t
                 .rooms
                 .iter()
@@ -450,6 +602,7 @@ impl Presence {
                 "person": person,
                 "room": room,
                 "last_heard_s": t.last_any.map(|ts| now.saturating_duration_since(ts).as_secs()),
+                "motion": motion_json(t.motion, now),
                 "scanners": scanners
                     .into_iter()
                     .map(|(room, rssi, age_s)| json!({
@@ -490,7 +643,7 @@ impl Presence {
                 })
             })
             .collect();
-        json!({ "people": people, "scanners": scanners, "changes": changes })
+        json!({ "people": people, "scanners": scanners, "changes": changes, "floors": st.floors })
     }
 
     fn log_change(st: &mut StateInner, at: Instant, beacon: &str, from: Option<String>, to: Option<String>) {
@@ -505,7 +658,7 @@ impl Presence {
         let mut out = HashMap::new();
         for k in keys {
             if let Some(t) = st.beacons.get_mut(&k) {
-                if let Some(rm) = Self::resolve_beacon(t, now).0 {
+                if let Some(rm) = Self::resolve_beacon(t, &st.floors, now).0 {
                     let label = st.names.get(&k).cloned().unwrap_or_else(|| k.clone());
                     out.insert(label, rm);
                 }
@@ -520,7 +673,7 @@ impl Presence {
         let mut others = Vec::new();
         for k in keys {
             if let Some(t) = st.beacons.get_mut(&k) {
-                if Self::resolve_beacon(t, now).0.as_deref() == Some(target_room) {
+                if Self::resolve_beacon(t, &st.floors, now).0.as_deref() == Some(target_room) {
                     others.push(st.names.get(&k).cloned().unwrap_or_else(|| k.clone()));
                 }
             }
@@ -529,7 +682,11 @@ impl Presence {
         others
     }
 
-    fn resolve_beacon(st: &mut BeaconTracker, now: Instant) -> (Option<String>, bool, HashMap<String, f64>) {
+    fn resolve_beacon(
+        st: &mut BeaconTracker,
+        floors: &HashMap<String, FloorInfo>,
+        now: Instant,
+    ) -> (Option<String>, bool, HashMap<String, f64>) {
         let prev = st.current.clone();
         let fresh: HashMap<String, f64> = st
             .rooms
@@ -538,6 +695,59 @@ impl Presence {
             .map(|(k, r)| (k.clone(), (r.rssi * 10.0).round() / 10.0))
             .collect();
 
+        // Way out of a wrong room: overwhelming, lasting evidence for another
+        // room wins whatever the gates below say.
+        let top = fresh.iter().max_by(|a, b| a.1.total_cmp(b.1)).map(|(k, v)| (k.clone(), *v));
+        match (st.current.clone(), top) {
+            (Some(cur), Some((room, rssi))) if room != cur => {
+                let cur_rssi = fresh.get(&cur).copied().unwrap_or(MIN_RSSI);
+                if rssi >= cur_rssi + OVERRIDE_DB {
+                    match &st.overriding {
+                        Some((r, since)) if r == &room && now.saturating_duration_since(*since) >= OVERRIDE_FOR => {
+                            st.current = Some(room);
+                            st.pending = None;
+                            st.overriding = None;
+                            return Self::settle(st, prev, fresh);
+                        }
+                        Some((r, _)) if r == &room => {}
+                        _ => st.overriding = Some((room, now)),
+                    }
+                } else {
+                    st.overriding = None;
+                }
+            }
+            _ => st.overriding = None,
+        }
+
+        // Floor gate: rooms this phone can't have reached without (or with)
+        // the stairs drop out of the running. After the stairs that includes
+        // the current room, so the switch to the new floor needs no margin.
+        // `fresh` itself is returned unfiltered so every reading still shows.
+        let floor_of = |room: &str| floors.get(&room.to_lowercase());
+        // Metres climbed since entering the current room, while walking.
+        let climbed = match (st.current.as_deref().and_then(floor_of), st.motion.and_then(|m| m.climb)) {
+            (Some(_), Some(climb)) if st.motion.is_some_and(|m| m.allows_switch(now)) => Some(climb - st.climb_at_room),
+            _ => None,
+        };
+        let cur_floor = st.current.as_deref().and_then(floor_of);
+        let reachable = |room: &str| match (climbed, cur_floor, floor_of(room)) {
+            (Some(d), Some(cf), Some(rf)) if d.abs() < FLOOR_CHANGE_M => rf.id == cf.id,
+            (Some(d), Some(cf), Some(rf)) => {
+                rf.id != cf.id
+                    && match (cf.level, rf.level) {
+                        (Some(a), Some(b)) => (b > a) == (d > 0.0),
+                        _ => true,
+                    }
+            }
+            _ => true,
+        };
+        let candidates: HashMap<String, f64> =
+            fresh.iter().filter(|(k, _)| reachable(k)).map(|(k, v)| (k.clone(), *v)).collect();
+        if candidates.is_empty() {
+            st.pending = None;
+            return (st.current.clone(), st.current != prev, fresh);
+        }
+
         if fresh.is_empty() {
             st.pending = None;
             // Nightstand rule: stay in the last room entered until another room
@@ -545,11 +755,17 @@ impl Presence {
             return (st.current.clone(), st.current != prev, fresh);
         }
 
-        let (best_room, best_rssi) = fresh
+        let (best_room, best_rssi) = candidates
             .iter()
             .max_by(|a, b| a.1.total_cmp(b.1))
             .map(|(k, v)| (k.clone(), *v))
             .unwrap();
+
+        // Motion gate: a phone that says it is still keeps its room.
+        if st.current.is_some() && st.motion.is_some_and(|m| !m.allows_switch(now)) {
+            st.pending = None;
+            return (st.current.clone(), st.current != prev, fresh);
+        }
 
         match st.current.clone() {
             None => {
@@ -559,7 +775,7 @@ impl Presence {
             Some(ref cur) if cur == &best_room => {
                 st.pending = None;
             }
-            Some(ref cur) => match fresh.get(cur).copied() {
+            Some(ref cur) => match candidates.get(cur).copied() {
                 None => {
                     st.current = Some(best_room);
                     st.pending = None;
@@ -578,7 +794,63 @@ impl Presence {
             },
         }
 
+        Self::settle(st, prev, fresh)
+    }
+
+    /// After a room change, measure stairs from the new room's floor.
+    fn settle(
+        st: &mut BeaconTracker,
+        prev: Option<String>,
+        fresh: HashMap<String, f64>,
+    ) -> (Option<String>, bool, HashMap<String, f64>) {
+        if st.current != prev {
+            st.overriding = None;
+            if let Some(climb) = st.motion.and_then(|m| m.climb) {
+                st.climb_at_room = climb;
+            }
+        }
         (st.current.clone(), st.current != prev, fresh)
+    }
+
+    /// "I'm here": put `beacon` in `room` now, whatever the scanners say, and
+    /// count stairs from here. Returns `None` for an empty room name.
+    pub fn set_room_at(&self, beacon: &str, room: &str, now: Instant) -> Option<Update> {
+        let b = norm_beacon(beacon);
+        let room = room.trim();
+        if room.is_empty() || room.len() > 60 {
+            return None;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let st = &mut *st;
+        let t = st.beacons.entry(b.clone()).or_default();
+        let before = t.current.replace(room.to_string());
+        t.pending = None;
+        t.overriding = None;
+        t.climb_at_room = t.motion.and_then(|m| m.climb).unwrap_or(0.0);
+        let changed = before.as_deref() != Some(room);
+        if changed {
+            Self::log_change(st, now, &b, before, Some(room.to_string()));
+            self.persist(st);
+        }
+        let scanners = st.beacons.get(&b).map(|t| {
+            t.rooms
+                .iter()
+                .filter(|(_, r)| now.saturating_duration_since(r.seen) <= STALE_AFTER)
+                .map(|(k, r)| (k.clone(), (r.rssi * 10.0).round() / 10.0))
+                .collect()
+        });
+        let person = st.names.get(&b).cloned();
+        let others_in_room = Self::others_in_room(st, &b, Some(room), now);
+        let occupants = Self::occupants(st, now);
+        Some(Update {
+            beacon: b,
+            person,
+            room: Some(room.to_string()),
+            changed,
+            scanners: scanners.unwrap_or_default(),
+            occupants,
+            others_in_room,
+        })
     }
 
     fn persist(&self, st: &StateInner) {
@@ -618,6 +890,102 @@ pub fn sync_away_with_ha(v: &Arc<Voice>) {
     for upd in v.presence.apply_ha_states(&states, Instant::now()) {
         tracing::info!(beacon = %upd.beacon, person = ?upd.person, "presence: HA person left home -> away");
         push_to_ha(v.clone(), upd);
+    }
+}
+
+/// Load which floor each room is on, first source that has any:
+/// `MH_ROOM_FLOORS` (`Loft=2,Family Room=1,Office=0`; a number is the level),
+/// Home Arbitrator's rooms and floors (what the app edits, with levels), then
+/// Home Assistant's areas and their floors (no levels), by area name and id.
+pub fn refresh_floors(v: &Arc<Voice>) {
+    let now = Instant::now();
+    if let Some(map) = std::env::var("MH_ROOM_FLOORS").ok().and_then(|s| parse_room_floors(&s)) {
+        v.presence.set_floors(map, now);
+        return;
+    }
+    if let Some(a) = v.arbitrator.as_ref().filter(|a| a.has_token()) {
+        let etag = v.presence.floors_etag();
+        let headers: Vec<(&str, &str)> = etag.as_deref().map(|e| ("If-None-Match", e)).into_iter().collect();
+        match a.call("GET", "/v1/home", None, &headers, None, Duration::from_secs(15)) {
+            Ok(r) if r.status == 304 => return,
+            Ok(r) if r.status == 200 => match serde_json::from_slice::<Value>(&r.body).map(|h| floors_from_home(&h)) {
+                Ok(map) if !map.is_empty() => {
+                    tracing::info!(rooms = map.len(), "presence: room floors loaded from Arbitrator");
+                    v.presence.set_floors(map, now);
+                    v.presence.set_floors_etag(r.etag);
+                    return;
+                }
+                Ok(_) => tracing::info!("presence: Arbitrator has no rooms on floors; trying Home Assistant"),
+                Err(e) => tracing::warn!("presence: room floors: bad home from Arbitrator: {e}"),
+            },
+            Ok(r) => tracing::warn!(status = r.status, "presence: room floors: Arbitrator refused /v1/home"),
+            Err(e) => tracing::warn!("presence: room floors from Arbitrator: {e:#}"),
+        }
+    }
+    let tpl = json!({ "template": FLOORS_TEMPLATE });
+    match v.ha("POST", "/api/template", Some(&tpl)) {
+        Ok((200, body)) => match serde_json::from_str::<HashMap<String, Option<String>>>(body.trim()) {
+            Ok(raw) => {
+                let map: HashMap<String, FloorInfo> =
+                    raw.into_iter().filter_map(|(k, f)| Some((k, FloorInfo { id: f?, level: None }))).collect();
+                tracing::info!(rooms = map.len(), "presence: room floors loaded from Home Assistant");
+                v.presence.set_floors(map, now);
+            }
+            Err(e) => tracing::warn!("presence: room floors: bad template output: {e}"),
+        },
+        Ok((status, _)) => tracing::warn!(status, "presence: room floors: Home Assistant refused the template"),
+        Err(e) => tracing::warn!("presence: room floors: {e:#}"),
+    }
+}
+
+/// `{"Family Room": "main", "family_room": "main", ...}`; areas with no floor map to null.
+const FLOORS_TEMPLATE: &str = "{% set ns = namespace(m={}) %}{% for a in areas() %}\
+{% set ns.m = dict(ns.m, **{area_name(a): floor_id(a), a: floor_id(a)}) %}{% endfor %}{{ ns.m | tojson }}";
+
+fn parse_room_floors(s: &str) -> Option<HashMap<String, FloorInfo>> {
+    let map: HashMap<String, FloorInfo> = s
+        .split(',')
+        .filter_map(|pair| {
+            let (room, floor) = pair.split_once('=')?;
+            let (room, floor) = (room.trim(), floor.trim());
+            let info = FloorInfo { id: floor.to_string(), level: floor.parse().ok() };
+            (!room.is_empty() && !floor.is_empty()).then(|| (room.to_string(), info))
+        })
+        .collect();
+    (!map.is_empty()).then_some(map)
+}
+
+/// Rooms (by name and alias) on a floor, from Arbitrator's `GET /v1/home`.
+fn floors_from_home(home: &Value) -> HashMap<String, FloorInfo> {
+    let floors: HashMap<i64, Option<i64>> = home["floors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|f| Some((f["id"].as_i64()?, f["level"].as_i64())))
+        .collect();
+    let mut out = HashMap::new();
+    for r in home["rooms"].as_array().into_iter().flatten() {
+        let Some(fid) = r["floor_id"].as_i64() else { continue };
+        let Some(level) = floors.get(&fid) else { continue };
+        let info = FloorInfo { id: fid.to_string(), level: *level };
+        let names = r["name"].as_str().into_iter().chain(r["aliases"].as_array().into_iter().flatten().filter_map(Value::as_str));
+        for n in names {
+            out.insert(n.to_string(), info.clone());
+        }
+    }
+    out
+}
+
+/// `"moving"`, `"still"` (a stale "moving" counts as still) or `null` when the
+/// phone never reported motion, plus how long ago it last reported.
+fn motion_json(m: Option<Motion>, now: Instant) -> Value {
+    match m {
+        None => Value::Null,
+        Some(m) => json!({
+            "state": if m.allows_switch(now) { "moving" } else { "still" },
+            "age_s": now.saturating_duration_since(m.at).as_secs(),
+            "climb_m": m.climb.map(|c| (c * 10.0).round() / 10.0),
+        }),
     }
 }
 
@@ -664,6 +1032,8 @@ pub fn routes() -> Router<Arc<Voice>> {
         .route("/api/voice/presence", get(get_presence).post(post_presence))
         .route("/api/voice/presence/register", post(register_presence))
         .route("/api/voice/presence/away", post(post_away))
+        .route("/api/voice/presence/motion", post(post_motion))
+        .route("/api/voice/presence/here", post(post_here))
         .route("/api/voice/presence/events", get(presence_events))
 }
 
@@ -700,6 +1070,23 @@ struct RegisterRequest {
 #[derive(Deserialize)]
 struct AwayRequest {
     beacon: String,
+}
+
+#[derive(Deserialize)]
+struct HereRequest {
+    beacon: String,
+    room: String,
+}
+
+#[derive(Deserialize)]
+struct MotionRequest {
+    beacon: String,
+    /// `null`: this phone can't detect motion.
+    #[serde(default)]
+    moving: Option<bool>,
+    /// Metres climbed since the phone started walking; absent without a barometer.
+    #[serde(default)]
+    climb_m: Option<f64>,
 }
 
 async fn get_presence(
@@ -750,6 +1137,47 @@ async fn post_away(
         push_to_ha(v, upd);
     }
     Json(json!({ "ok": true, "changed": changed })).into_response()
+}
+
+/// `POST /api/voice/presence/here {beacon, room}`: a person says which room
+/// they are in. Corrects a wrong room right away; the stairs count restarts.
+async fn post_here(State(v): State<Arc<Voice>>, headers: HeaderMap, Json(req): Json<HereRequest>) -> Response {
+    if !authorized(&v, &headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    let Some(upd) = v.presence.set_room_at(&req.beacon, &req.room, Instant::now()) else {
+        return (StatusCode::BAD_REQUEST, "room must be 1-60 characters").into_response();
+    };
+    let room = upd.room.clone();
+    if upd.changed {
+        tracing::info!(beacon = %upd.beacon, person = ?upd.person, room = ?upd.room, "presence: room set by hand");
+        push_to_ha(v.clone(), upd);
+    }
+    Json(json!({ "ok": true, "room": room })).into_response()
+}
+
+/// `POST /api/voice/presence/motion {beacon, moving}`: the phone started or
+/// stopped moving (`moving: null` when it can't tell). Sent only on changes (plus about once a minute while still
+/// walking), so it costs a few tiny requests per walk between rooms.
+async fn post_motion(
+    State(v): State<Arc<Voice>>,
+    headers: HeaderMap,
+    Json(req): Json<MotionRequest>,
+) -> Response {
+    if !authorized(&v, &headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    let now = Instant::now();
+    if v.presence.set_motion_at(&req.beacon, req.moving, req.climb_m, now) {
+        tracing::debug!(beacon = %norm_beacon(&req.beacon), moving = ?req.moving, climb_m = ?req.climb_m, "presence: motion");
+    }
+    if req.moving == Some(true) && v.presence.floors_stale(now) {
+        // Mark first so a burst of reports starts one fetch, not many.
+        v.presence.touch_floors(now);
+        let v = v.clone();
+        tokio::task::spawn_blocking(move || refresh_floors(&v));
+    }
+    Json(json!({ "ok": true, "moving": req.moving })).into_response()
 }
 
 async fn post_presence(
@@ -1031,5 +1459,214 @@ mod tests {
         let v = p.people_at(t0 + Duration::from_secs(41));
         assert_eq!(v["changes"][0]["from"], "Office");
         assert!(v["changes"][0]["to"].is_null());
+    }
+
+    #[test]
+    fn still_phone_keeps_its_room_even_when_another_scanner_is_louder() {
+        let p = Presence::new_for_test();
+        let t0 = Instant::now();
+        let b = "1111-2222";
+        p.record_at(b, "Family Room", -60.0, 0.0, t0);
+        assert!(p.set_motion_at(b, Some(false), None, t0));
+        // Loft is 10 dB louder for a long time, but the phone is sitting still.
+        for s in 1..20 {
+            let u = p.record_at(b, "Loft", -50.0, 0.0, t0 + Duration::from_secs(s));
+            p.record_at(b, "Family Room", -60.0, 0.0, t0 + Duration::from_secs(s));
+            assert_eq!(u.room.as_deref(), Some("Family Room"));
+        }
+        // Even when Family Room stops hearing it (until the override, 20 s on).
+        let u = p.record_at(b, "Loft", -50.0, 0.0, t0 + Duration::from_secs(60));
+        assert_eq!(u.room.as_deref(), Some("Family Room"));
+        assert_eq!(p.people_at(t0 + Duration::from_secs(60))["people"][0]["motion"]["state"], "still");
+        // The phone lost its step sensor permission: plain signal strength again.
+        assert!(p.set_motion_at(b, None, None, t0 + Duration::from_secs(61)));
+        p.record_at(b, "Loft", -50.0, 0.0, t0 + Duration::from_secs(62));
+        let u = p.record_at(b, "Loft", -50.0, 0.0, t0 + Duration::from_secs(65));
+        assert_eq!(u.room.as_deref(), Some("Loft"));
+    }
+
+    #[test]
+    fn moving_phone_switches_as_fast_as_before() {
+        let p = Presence::new_for_test();
+        let t0 = Instant::now();
+        let b = "1111-2222";
+        p.record_at(b, "Family Room", -60.0, 0.0, t0);
+        p.set_motion_at(b, Some(false), None, t0);
+        assert!(p.set_motion_at(b, Some(true), None, t0 + Duration::from_secs(10)));
+        assert!(!p.set_motion_at(b, Some(true), None, t0 + Duration::from_secs(10)), "repeat is not a change");
+        let u = p.record_at(b, "Loft", -45.0, 0.0, t0 + Duration::from_secs(11));
+        assert_eq!(u.room.as_deref(), Some("Family Room"), "hold time still applies");
+        let u = p.record_at(b, "Loft", -45.0, 0.0, t0 + Duration::from_secs(13));
+        assert_eq!(u.room.as_deref(), Some("Loft"));
+        assert!(u.changed);
+    }
+
+    #[test]
+    fn lost_still_report_expires_moving() {
+        let p = Presence::new_for_test();
+        let t0 = Instant::now();
+        let b = "1111-2222";
+        p.record_at(b, "Family Room", -60.0, 0.0, t0);
+        p.set_motion_at(b, Some(true), None, t0);
+        let later = t0 + MOVING_EXPIRES + Duration::from_secs(1);
+        p.record_at(b, "Loft", -45.0, 0.0, later);
+        let u = p.record_at(b, "Loft", -45.0, 0.0, later + Duration::from_secs(5));
+        assert_eq!(u.room.as_deref(), Some("Family Room"));
+    }
+
+    #[test]
+    fn still_phone_with_no_room_yet_still_gets_one() {
+        let p = Presence::new_for_test();
+        let t0 = Instant::now();
+        p.set_motion_at("1111-2222", Some(false), None, t0);
+        let u = p.record_at("1111-2222", "Office", -60.0, 0.0, t0);
+        assert_eq!(u.room.as_deref(), Some("Office"));
+    }
+
+    fn house(p: &Presence, now: Instant) {
+        // No levels, as Home Assistant gives them.
+        let floors = [("Loft", "top"), ("Master Bedroom", "top"), ("family room", "main"), ("Office", "basement")];
+        p.set_floors(floors.iter().map(|(r, f)| (r.to_string(), FloorInfo { id: f.to_string(), level: None })).collect(), now);
+    }
+
+    #[test]
+    fn walking_without_stairs_stays_on_the_same_floor() {
+        let p = Presence::new_for_test();
+        let t0 = Instant::now();
+        house(&p, t0);
+        let b = "1111-2222";
+        p.record_at(b, "Loft", -60.0, 0.0, t0);
+        p.set_motion_at(b, Some(true), Some(0.0), t0);
+        // Family Room (a floor down) is much louder, but the phone hasn't climbed.
+        for s in 1..6 {
+            let u = p.record_at(b, "Family Room", -45.0, 0.0, t0 + Duration::from_secs(s));
+            assert_eq!(u.room.as_deref(), Some("Loft"));
+        }
+        // Master Bedroom is on the same floor, so it can win.
+        p.record_at(b, "Master Bedroom", -50.0, 0.0, t0 + Duration::from_secs(6));
+        let u = p.record_at(b, "Master Bedroom", -50.0, 0.0, t0 + Duration::from_secs(9));
+        assert_eq!(u.room.as_deref(), Some("Master Bedroom"));
+    }
+
+    #[test]
+    fn taking_the_stairs_allows_only_another_floor() {
+        let p = Presence::new_for_test();
+        let t0 = Instant::now();
+        house(&p, t0);
+        let b = "1111-2222";
+        p.record_at(b, "Loft", -55.0, 0.0, t0);
+        p.set_motion_at(b, Some(true), Some(0.0), t0);
+        // Down the stairs: about 3 m lower.
+        p.set_motion_at(b, Some(true), Some(-3.1), t0 + Duration::from_secs(4));
+        p.record_at(b, "Master Bedroom", -50.0, 0.0, t0 + Duration::from_secs(5));
+        p.record_at(b, "Family Room", -52.0, 0.0, t0 + Duration::from_secs(5));
+        let u = p.record_at(b, "Family Room", -52.0, 0.0, t0 + Duration::from_secs(8));
+        assert_eq!(u.room.as_deref(), Some("Family Room"), "Master Bedroom is louder but upstairs");
+        // Now on the main floor: walking on without stairs keeps it there.
+        p.record_at(b, "Loft", -40.0, 0.0, t0 + Duration::from_secs(9));
+        let u = p.record_at(b, "Loft", -40.0, 0.0, t0 + Duration::from_secs(12));
+        assert_eq!(u.room.as_deref(), Some("Family Room"));
+        let v = p.people_at(t0 + Duration::from_secs(12));
+        assert_eq!(v["people"][0]["motion"]["climb_m"], -3.1);
+        assert_eq!(v["floors"]["office"]["id"], "basement");
+    }
+
+    #[test]
+    fn rooms_without_a_floor_or_phones_without_a_barometer_are_not_gated() {
+        let p = Presence::new_for_test();
+        let t0 = Instant::now();
+        house(&p, t0);
+        p.record_at("1111-2222", "Loft", -60.0, 0.0, t0);
+        p.set_motion_at("1111-2222", Some(true), None, t0);
+        p.record_at("1111-2222", "Family Room", -45.0, 0.0, t0 + Duration::from_secs(1));
+        let u = p.record_at("1111-2222", "Family Room", -45.0, 0.0, t0 + Duration::from_secs(4));
+        assert_eq!(u.room.as_deref(), Some("Family Room"));
+
+        p.record_at("3333-4444", "Loft", -60.0, 0.0, t0);
+        p.set_motion_at("3333-4444", Some(true), Some(0.0), t0);
+        p.record_at("3333-4444", "Garage", -45.0, 0.0, t0 + Duration::from_secs(1));
+        let u = p.record_at("3333-4444", "Garage", -45.0, 0.0, t0 + Duration::from_secs(4));
+        assert_eq!(u.room.as_deref(), Some("Garage"));
+    }
+
+    #[test]
+    fn room_floors_env_parses() {
+        let m = parse_room_floors(" Loft = 2 ,Office=basement,bad, =x").unwrap();
+        assert_eq!(m.len(), 2);
+        assert_eq!(m["Loft"], FloorInfo { id: "2".into(), level: Some(2) });
+        assert_eq!(m["Office"].level, None);
+        assert!(parse_room_floors("").is_none());
+    }
+
+    #[test]
+    fn known_levels_tell_up_from_down() {
+        let p = Presence::new_for_test();
+        let t0 = Instant::now();
+        p.set_floors(parse_room_floors("Loft=2,Master Bedroom=2,Family Room=1,Office=0").unwrap(), t0);
+        let b = "1111-2222";
+        p.record_at(b, "Family Room", -55.0, 0.0, t0);
+        p.set_motion_at(b, Some(true), Some(0.0), t0);
+        // Up the stairs: the basement Office can't be it, even if it is loudest.
+        p.set_motion_at(b, Some(true), Some(3.0), t0 + Duration::from_secs(4));
+        p.record_at(b, "Office", -45.0, 0.0, t0 + Duration::from_secs(5));
+        let u = p.record_at(b, "Loft", -60.0, 0.0, t0 + Duration::from_secs(5));
+        assert_eq!(u.room.as_deref(), Some("Loft"));
+    }
+
+    #[test]
+    fn floors_come_from_arbitrators_home() {
+        let home = json!({
+            "floors": [{ "id": 1, "level": 0 }, { "id": 2, "level": 1 }],
+            "rooms": [
+                { "name": "Family Room", "floor_id": 1, "aliases": ["den"] },
+                { "name": "Loft", "floor_id": 2, "aliases": [] },
+                { "name": "Garage", "floor_id": null },
+            ]
+        });
+        let m = floors_from_home(&home);
+        assert_eq!(m.len(), 3);
+        assert_eq!(m["den"], FloorInfo { id: "1".into(), level: Some(0) });
+        assert_eq!(m["Loft"].level, Some(1));
+    }
+
+    #[test]
+    fn a_wrong_room_corrects_itself_past_the_gates() {
+        let p = Presence::new_for_test();
+        let t0 = Instant::now();
+        p.set_floors(parse_room_floors("Loft=2,Family Room=1").unwrap(), t0);
+        let b = "1111-2222";
+        // Wrongly placed in the Loft while actually sitting in the Family Room.
+        p.record_at(b, "Loft", -70.0, 0.0, t0);
+        p.set_motion_at(b, Some(false), Some(0.0), t0);
+        let mut room = None;
+        for s in 1..=25 {
+            let at = t0 + Duration::from_secs(s);
+            p.record_at(b, "Loft", -85.0, 0.0, at);
+            room = p.record_at(b, "Family Room", -55.0, 0.0, at).room;
+            if s < 20 {
+                assert_eq!(room.as_deref(), Some("Loft"), "not before {OVERRIDE_FOR:?} at {s}s");
+            }
+        }
+        assert_eq!(room.as_deref(), Some("Family Room"));
+    }
+
+    #[test]
+    fn im_here_sets_the_room_and_restarts_the_stairs_count() {
+        let p = Presence::new_for_test();
+        let t0 = Instant::now();
+        p.set_floors(parse_room_floors("Loft=2,Master Bedroom=2,Family Room=1").unwrap(), t0);
+        let b = "1111-2222";
+        p.record_at(b, "Loft", -60.0, 0.0, t0);
+        p.set_motion_at(b, Some(true), Some(0.0), t0);
+        p.set_motion_at(b, Some(true), Some(-3.0), t0 + Duration::from_secs(3));
+        let u = p.set_room_at(b, "Family Room", t0 + Duration::from_secs(4)).unwrap();
+        assert!(u.changed);
+        assert_eq!(u.room.as_deref(), Some("Family Room"));
+        // Walking on with no more stairs: only Family Room's floor counts.
+        p.record_at(b, "Master Bedroom", -50.0, 0.0, t0 + Duration::from_secs(5));
+        let u = p.record_at(b, "Master Bedroom", -50.0, 0.0, t0 + Duration::from_secs(8));
+        assert_eq!(u.room.as_deref(), Some("Family Room"));
+        assert!(p.set_room_at(b, " ", t0).is_none());
+        assert_eq!(p.people_at(t0 + Duration::from_secs(8))["changes"][0]["to"], "Family Room");
     }
 }
