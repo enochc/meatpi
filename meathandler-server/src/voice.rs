@@ -145,7 +145,11 @@ pub struct Intent {
 impl Voice {
     pub fn from_env() -> Option<Self> {
         let token = std::env::var("MH_VOICE_TOKEN").ok().filter(|t| !t.trim().is_empty())?;
-        let llm_url = std::env::var("MH_LLM_URL").unwrap_or_else(|_| "http://10.43.1.211:8080".into());
+        // No default: the LLM's address lives only in the Pi's env file.
+        let Some(llm_url) = std::env::var("MH_LLM_URL").ok().filter(|u| !u.trim().is_empty()) else {
+            tracing::warn!("MH_VOICE_TOKEN is set but MH_LLM_URL is not; voice is off");
+            return None;
+        };
         // Reuse the proxy's upstream when no separate URL is given.
         let ha_url = std::env::var("MH_HA_URL")
             .ok()

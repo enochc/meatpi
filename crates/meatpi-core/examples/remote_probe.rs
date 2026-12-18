@@ -2,14 +2,18 @@
 //!
 //!     MEATHANDLER_PASS=... cargo run -p meatpi-core --features remote --example remote_probe
 //!
-//! `MEATHANDLER_URL` and `MEATHANDLER_USER` default to the home server.
+//! Needs `MEATHANDLER_URL` (from the gitignored .env); `MEATHANDLER_USER`
+//! defaults to `enoch`.
 
-use meatpi_core::remote::{RemoteClient, DEFAULT_URL};
+use meatpi_core::remote::RemoteClient;
 use std::time::Duration;
 
 fn main() {
     let var = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.to_string());
-    let url = var("MEATHANDLER_URL", DEFAULT_URL);
+    let url = std::env::var("MEATHANDLER_URL").unwrap_or_else(|_| {
+        eprintln!("Set MEATHANDLER_URL (e.g. in .env: set -a; . ./.env; set +a)");
+        std::process::exit(2)
+    });
     let client = RemoteClient::new(
         &url,
         &var("MEATHANDLER_USER", "enoch"),

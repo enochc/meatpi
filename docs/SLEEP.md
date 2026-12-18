@@ -93,7 +93,7 @@ The dongle reports its own supply voltage over plain HTTP, no ELM327 session and
 no CAN traffic:
 
 ```bash
-curl -s http://wican_14c19fd9573d.local/check_status | python3 -c \
+curl -s http://wican_<device-id>.local/check_status | python3 -c \
   "import sys,json; print(json.load(sys.stdin)['batt_voltage'])"
 # 14.2V
 ```

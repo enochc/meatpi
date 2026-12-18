@@ -3,7 +3,7 @@
 # Upload ca.crt to the WiCAN as a custom cert set so it trusts the server.
 # Usage: gen-certs.sh <server-ip> <out-dir>
 set -euo pipefail
-HOST_IP="${1:?server IP, e.g. 10.43.1.57}"
+HOST_IP="${1:?server IP, e.g. 192.168.1.20}"
 OUT="${2:-certs}"
 mkdir -p "$OUT"
 cd "$OUT"

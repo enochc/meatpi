@@ -60,7 +60,7 @@ scrollable tile grid instead of placing them side by side.
 ## The Wi-Fi routing gotcha
 
 **This dongle is in station mode, so you probably dodge it** — it sits on the
-normal Wi-Fi at `10.43.1.39`, the phone keeps its internet connection, and
+normal Wi-Fi at a DHCP address (`MEATPI_HOST`), the phone keeps its internet connection, and
 sockets route normally. The rest of this section matters only if you switch the
 dongle to access-point mode, which you would want for using the app away from
 home.

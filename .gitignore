@@ -15,3 +15,9 @@ docs/config_*.json
 __pycache__/
 *.pyc
 scripts/ble-presence-check.log
+
+# Local settings: real addresses, ports and tokens. Only the examples are committed.
+.env.*
+!.env.example
+*.inf
+*.ini

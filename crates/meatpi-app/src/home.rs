@@ -1,5 +1,7 @@
-//! The Home button: opens Home Assistant, which MeatHandler forwards on port
-//! 8444 of the same host (see meathandler-server/src/ha_proxy.rs).
+//! The Home button: opens Home Assistant, which MeatHandler forwards on a
+//! second HTTPS port of the same host (`MH_HA_ADDR`, see
+//! meathandler-server/src/ha_proxy.rs). The port comes from
+//! `MEATHANDLER_HA_PORT` at build time (the gitignored .env).
 //!
 //! - Android: launches the Home Assistant companion app, which keeps its own
 //!   login. If it is not installed, the UI offers the Play Store or the
@@ -16,15 +18,19 @@ pub const HA_PACKAGE: &str = "io.homeassistant.companion.android";
 pub const HA_PACKAGES: &[&str] = &[HA_PACKAGE, "io.homeassistant.companion.android.minimal"];
 const STORE_WEB: &str = "https://play.google.com/store/apps/details?id=io.homeassistant.companion.android";
 
-/// Home Assistant's address: the MeatHandler host on port 8444.
-pub fn ha_url(meathandler_url: &str) -> String {
+/// MeatHandler's Home Assistant port, set at build time (see build.rs).
+pub const HA_PORT: &str = env!("MEATPI_BUILD_MEATHANDLER_HA_PORT");
+
+/// Home Assistant's address: the MeatHandler host on `ha_port`. `None` when
+/// either is unknown.
+pub fn ha_url(meathandler_url: &str, ha_port: &str) -> Option<String> {
     let rest = meathandler_url.trim();
     let rest = rest.split_once("://").map_or(rest, |(_, r)| r);
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     let authority = authority.rsplit_once('@').map_or(authority, |(_, a)| a);
     let host = authority.split(':').next().unwrap_or("");
-    let host = if host.is_empty() { "meathandler.ddns.net" } else { host };
-    format!("https://{host}:8444/")
+    let port = ha_port.trim();
+    (!host.is_empty() && !port.is_empty()).then(|| format!("https://{host}:{port}/"))
 }
 
 pub enum Launch {
@@ -196,13 +202,16 @@ mod android {
 mod tests {
     use super::ha_url;
 
+    // Documentation names and addresses only (RFC 2606, RFC 5737).
     #[test]
-    fn same_host_port_8444() {
-        assert_eq!(ha_url("https://meathandler.ddns.net:8443"), "https://meathandler.ddns.net:8444/");
-        assert_eq!(ha_url("https://meathandler.ddns.net:8443/api/latest"), "https://meathandler.ddns.net:8444/");
-        assert_eq!(ha_url("http://10.43.1.57:8080"), "https://10.43.1.57:8444/");
-        assert_eq!(ha_url("meathandler.ddns.net"), "https://meathandler.ddns.net:8444/");
-        assert_eq!(ha_url("https://user:pw@meathandler.ddns.net:8443"), "https://meathandler.ddns.net:8444/");
-        assert_eq!(ha_url(""), "https://meathandler.ddns.net:8444/");
+    fn same_host_on_the_ha_port() {
+        let ha = |u| ha_url(u, "9444");
+        assert_eq!(ha("https://mh.example.net:9443").as_deref(), Some("https://mh.example.net:9444/"));
+        assert_eq!(ha("https://mh.example.net:9443/api/latest").as_deref(), Some("https://mh.example.net:9444/"));
+        assert_eq!(ha("http://192.0.2.7:9080").as_deref(), Some("https://192.0.2.7:9444/"));
+        assert_eq!(ha("mh.example.net").as_deref(), Some("https://mh.example.net:9444/"));
+        assert_eq!(ha("https://user:pw@mh.example.net:9443").as_deref(), Some("https://mh.example.net:9444/"));
+        assert_eq!(ha(""), None);
+        assert_eq!(ha_url("https://mh.example.net", ""), None);
     }
 }

@@ -404,16 +404,18 @@ export component AppWindow inherits Window {
     in property <Telemetry> data;
     in property <[string]> log-lines: [];
 
-    // This dongle runs in station mode on the home network. In access-point
-    // mode it would be 192.168.0.10 instead.
-    in-out property <string> host: "10.43.1.39";
+    // The WiCAN's factory access-point address. In station mode it gets a
+    // DHCP address on the home network: set MEATPI_HOST in .env.
+    in-out property <string> host: "192.168.0.10";
     in-out property <string> port: "35000";
     in-out property <bool> simulate: false;
     // Read the car through MeatHandler, which the dongle pushes to in AutoPID
     // mode. Works away from home too. Off means talk to the dongle directly,
     // which needs it in ELM327 mode.
     in-out property <bool> remote: true;
-    in-out property <string> remote-url: "https://meathandler.ddns.net:8443";
+    // Set from MEATHANDLER_URL at build time (see build.rs); never a real
+    // address here.
+    in-out property <string> remote-url: "";
     in-out property <string> remote-user: "enoch";
     in-out property <string> remote-pass: "";
     // Save the login to the OS secret store after a successful connect.
@@ -604,7 +606,7 @@ export component AppWindow inherits Window {
                     wrap: word-wrap;
                 }
                 Text {
-                    text: "Install it for one-tap access. Sign in once with https://meathandler.ddns.net:8444 and it stays signed in. Or open Home Assistant in the browser for now.";
+                    text: "Install it for one-tap access. Sign in once with MeatHandler's Home Assistant address and it stays signed in. Or open Home Assistant in the browser for now.";
                     color: Theme.muted;
                     font-size: 14px;
                     wrap: word-wrap;

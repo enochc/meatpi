@@ -5,10 +5,12 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 HOST_IP="${HOST_IP:-$(hostname -I | awk '{print $1}')}"
-PUBLIC_HOST="${PUBLIC_HOST:-meathandler.ddns.net}"
+# Real hostnames and ports are never committed. scripts/meathandler-deploy.sh
+# passes them in from the local .env; otherwise they come from $ENV.
+ENV=/etc/meathandler/env
+PUBLIC_HOST="${MH_PUBLIC_HOST:-$(grep '^MH_PUBLIC_HOST=' "$ENV" 2>/dev/null | cut -d= -f2- || true)}"
 USER_HOME="$(getent passwd "${SUDO_USER:-root}" | cut -d: -f6)"
 SSL_DIR="${SSL_DIR:-$USER_HOME/meathandler-ssl}"
-ENV=/etc/meathandler/env
 CERTS=/etc/meathandler/certs
 
 id meathandler >/dev/null 2>&1 || useradd --system --home /var/lib/meathandler --shell /usr/sbin/nologin meathandler
@@ -31,7 +33,7 @@ fi
 
 # Public No-IP cert, if one has been downloaded next to its key.
 PUB_CERT="$(ls "$SSL_DIR"/*.pem 2>/dev/null | head -1 || true)"
-if [ -n "$PUB_CERT" ] && [ -f "$SSL_DIR/$PUBLIC_HOST.key" ]; then
+if [ -n "$PUB_CERT" ] && [ -n "$PUBLIC_HOST" ] && [ -f "$SSL_DIR/$PUBLIC_HOST.key" ]; then
   install -m 644 "$PUB_CERT" "$CERTS/public.crt"
   install -m 640 "$SSL_DIR/$PUBLIC_HOST.key" "$CERTS/public.key"
   echo "Installed public certificate from $PUB_CERT"
@@ -61,9 +63,8 @@ set_default MH_HISTORY_IDLE_SECS 600
 # Voice commands from the phone app (POST /api/voice). The LLM is llama-server
 # on the EVK. Add MH_HA_TOKEN (a Home Assistant long-lived token) by hand.
 set_default MH_VOICE_TOKEN "$(openssl rand -hex 24)"
-set_default MH_LLM_URL http://10.43.1.211:8080
 # To hand voice to Home Arbitrator (and serve its /v1 API through this TLS
-# port), add by hand: MH_ARBITRATOR_URL=http://127.0.0.1:8095 and
+# port), add by hand: MH_ARBITRATOR_URL=http://<ARB_LISTEN> and
 # MH_ARBITRATOR_TOKEN=<token from `arbitrator client add meathandler`>.
 # Remove them to go back to MeatHandler's own voice pipeline.
 # House facts the voice assistant remembers, and its command log. The log
@@ -76,12 +77,17 @@ set_default MH_VOICE_LOG_KEEP 3
 # Which of the LLM's spoken answers voice uses; written with the defaults on
 # first start, edit it any time (see house.rs).
 set_default MH_ANSWER_RULES /var/lib/meathandler/answer-rules.json
-set_default MH_HTTP_ADDR 0.0.0.0:8080
-set_default MH_HTTPS_ADDR 0.0.0.0:8443
 set_default RUST_LOG info
-# Home Assistant on its own HTTPS port. Forward this port on the router too.
-set_default MH_HA_UPSTREAM 10.43.1.77:80
-set_default MH_HA_ADDR 0.0.0.0:8444
+# Addresses and ports (listeners, Home Assistant upstream, the LLM). They come
+# from the deploy machine's .env on a first install; see .env.example.
+# MH_HA_ADDR is Home Assistant's own HTTPS port: forward it on the router too.
+for key in MH_HTTP_ADDR MH_HTTPS_ADDR MH_HA_UPSTREAM MH_HA_ADDR MH_LLM_URL; do
+  if [ -n "${!key:-}" ]; then
+    set_default "$key" "${!key}"
+  elif ! grep -q "^$key=" "$ENV"; then
+    echo "No $key in $ENV yet: add $key=... there and re-run."
+  fi
+done
 # Phone alerts via ntfy. The topic name is the secret, so make it unguessable.
 set_default MH_NTFY_TOPIC "meathandler-$(openssl rand -hex 12)"
 set_default MH_PLUG_ALERT_SECS 120
@@ -97,9 +103,10 @@ sleep 1
 systemctl --no-pager --lines=5 status meathandler || true
 
 echo
-echo "Dashboard:  https://$PUBLIC_HOST:8443/  (or http://$HOST_IP:8080/ at home)"
+port_of() { grep "^$1=" "$ENV" | cut -d= -f2- | sed 's/.*://'; }
+echo "Dashboard:  https://${PUBLIC_HOST:-$HOST_IP}:$(port_of MH_HTTPS_ADDR)/  (or http://$HOST_IP:$(port_of MH_HTTP_ADDR)/ at home)"
 echo "Login:      $(grep ^MH_DASH_USER= "$ENV" | cut -d= -f2) / $(grep ^MH_DASH_PASS= "$ENV" | cut -d= -f2)"
-echo "Home Assistant: https://$PUBLIC_HOST:8444/"
+echo "Home Assistant: https://${PUBLIC_HOST:-$HOST_IP}:$(port_of MH_HA_ADDR)/"
 echo "WiCAN token: $(grep ^MH_TOKEN= "$ENV" | cut -d= -f2)"
 TOPIC="$(grep ^MH_NTFY_TOPIC= "$ENV" | cut -d= -f2)"
 echo "ntfy topic: $TOPIC   (subscribe to this in the ntfy app)"
