@@ -11,7 +11,7 @@
 //! leaving home Wi-Fi).
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     convert::Infallible,
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -49,6 +49,28 @@ const MIN_RSSI: f64 = -96.0;
 const ALPHA: f64 = 0.45;
 /// Cap tracked beacons in memory so stray public beacons never grow unbounded.
 const MAX_BEACONS: usize = 64;
+/// Scanners (by room name) whose last report is kept for `?all=1`.
+const MAX_SCANNERS: usize = 32;
+/// Recent room changes kept for `?all=1`.
+const MAX_CHANGES: usize = 30;
+
+/// The last report one scanner sent, so a scanner that never reports stands out.
+#[derive(Debug, Clone)]
+struct ScannerStat {
+    last: Instant,
+    reports: u64,
+    beacon: String,
+    rssi: f64,
+}
+
+/// One room change, newest kept last.
+#[derive(Debug, Clone)]
+struct Change {
+    at: Instant,
+    beacon: String,
+    from: Option<String>,
+    to: Option<String>,
+}
 
 #[derive(Debug, Clone)]
 struct RoomReading {
@@ -69,6 +91,10 @@ struct StateInner {
     beacons: HashMap<String, BeaconTracker>,
     /// beacon_id -> friendly person name (e.g. "7a3f-19b2" -> "Enoch").
     names: HashMap<String, String>,
+    /// scanner room -> its last report. Not persisted.
+    scanners: HashMap<String, ScannerStat>,
+    /// Recent room changes, oldest first. Not persisted.
+    changes: VecDeque<Change>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -132,7 +158,7 @@ impl Presence {
         Self {
             entity_id,
             names_file: Some(path),
-            state: Mutex::new(StateInner { beacons, names: persisted.names }),
+            state: Mutex::new(StateInner { beacons, names: persisted.names, ..Default::default() }),
             events: broadcast::channel(32).0,
         }
     }
@@ -196,7 +222,21 @@ impl Presence {
             }
         }
         let adjusted = rssi + offset;
+        if !st.scanners.contains_key(room) && st.scanners.len() >= MAX_SCANNERS {
+            if let Some(evict) = st.scanners.iter().min_by_key(|(_, s)| s.last).map(|(k, _)| k.clone()) {
+                st.scanners.remove(&evict);
+            }
+        }
+        let stat = st
+            .scanners
+            .entry(room.to_string())
+            .or_insert(ScannerStat { last: now, reports: 0, beacon: String::new(), rssi: adjusted });
+        stat.last = now;
+        stat.reports += 1;
+        stat.beacon = b.clone();
+        stat.rssi = adjusted;
         let tracker = st.beacons.entry(b.clone()).or_default();
+        let before = tracker.current.clone();
         if adjusted >= MIN_RSSI {
             let entry = tracker.rooms.entry(room.to_string()).or_insert(RoomReading { rssi: adjusted, seen: now });
             if now.saturating_duration_since(entry.seen) > STALE_AFTER {
@@ -208,6 +248,9 @@ impl Presence {
             tracker.last_any = Some(now);
         }
         let (resolved_room, changed, scanners) = Self::resolve_beacon(tracker, now);
+        if resolved_room != before {
+            Self::log_change(&mut st, now, &b, before, resolved_room.clone());
+        }
         if changed {
             self.persist(&st);
         }
@@ -231,16 +274,14 @@ impl Presence {
         let b = norm_beacon(beacon);
         let now = Instant::now();
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let changed = if let Some(t) = st.beacons.get_mut(&b) {
-            let had = t.current.is_some();
-            t.current = None;
+        let left = st.beacons.get_mut(&b).and_then(|t| {
             t.pending = None;
             t.rooms.clear();
-            had
-        } else {
-            false
-        };
+            t.current.take()
+        });
+        let changed = left.is_some();
         if changed {
+            Self::log_change(&mut st, now, &b, left, None);
             self.persist(&st);
         }
         let person = st.names.get(&b).cloned();
@@ -420,7 +461,43 @@ impl Presence {
                     .collect::<Vec<_>>(),
             }));
         }
-        json!({ "people": people })
+        let mut scanners: Vec<(&String, &ScannerStat)> = st.scanners.iter().collect();
+        scanners.sort_by_key(|(room, _)| room.to_lowercase());
+        let scanners: Vec<Value> = scanners
+            .into_iter()
+            .map(|(room, s)| {
+                json!({
+                    "room": room,
+                    "last_report_s": now.saturating_duration_since(s.last).as_secs(),
+                    "reports": s.reports,
+                    "beacon": s.beacon,
+                    "person": st.names.get(&s.beacon),
+                    "rssi": (s.rssi * 10.0).round() / 10.0,
+                })
+            })
+            .collect();
+        let changes: Vec<Value> = st
+            .changes
+            .iter()
+            .rev()
+            .map(|c| {
+                json!({
+                    "ago_s": now.saturating_duration_since(c.at).as_secs(),
+                    "beacon": c.beacon,
+                    "person": st.names.get(&c.beacon),
+                    "from": c.from,
+                    "to": c.to,
+                })
+            })
+            .collect();
+        json!({ "people": people, "scanners": scanners, "changes": changes })
+    }
+
+    fn log_change(st: &mut StateInner, at: Instant, beacon: &str, from: Option<String>, to: Option<String>) {
+        if st.changes.len() >= MAX_CHANGES {
+            st.changes.pop_front();
+        }
+        st.changes.push_back(Change { at, beacon: beacon.to_string(), from, to });
     }
 
     fn occupants(st: &mut StateInner, now: Instant) -> HashMap<String, String> {
@@ -935,5 +1012,24 @@ mod tests {
         assert_eq!(people[0]["last_heard_s"], 40);
         assert!(people[1]["person"].is_null());
         assert_eq!(people[1]["room"], "Kitchen");
+
+        let scanners = v["scanners"].as_array().unwrap();
+        let rooms: Vec<&str> = scanners.iter().map(|s| s["room"].as_str().unwrap()).collect();
+        assert_eq!(rooms, ["Kitchen", "Loft", "Office"]);
+        assert_eq!(scanners[1]["person"], "Enoch");
+        assert_eq!(scanners[1]["last_report_s"], 40);
+        assert_eq!(scanners[1]["reports"], 1);
+
+        // Newest first: Kitchen's phone arrived after Enoch reached the Office.
+        let changes = v["changes"].as_array().unwrap();
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[0]["to"], "Kitchen");
+        assert_eq!(changes[1]["person"], "Enoch");
+        assert!(changes[1]["from"].is_null());
+
+        p.mark_away("1111-2222");
+        let v = p.people_at(t0 + Duration::from_secs(41));
+        assert_eq!(v["changes"][0]["from"], "Office");
+        assert!(v["changes"][0]["to"].is_null());
     }
 }
