@@ -382,6 +382,47 @@ impl Presence {
         })
     }
 
+    /// JSON for `GET /api/voice/presence?all=1`: every tracked phone with its
+    /// room and what each scanner last heard from it, so a person can check
+    /// that every scanner is reporting. Bounded by [`MAX_BEACONS`].
+    pub fn people(&self) -> Value {
+        self.people_at(Instant::now())
+    }
+
+    fn people_at(&self, now: Instant) -> Value {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut keys: Vec<String> = st.beacons.keys().cloned().collect();
+        keys.sort();
+        let mut people = Vec::with_capacity(keys.len());
+        for k in keys {
+            let person = st.names.get(&k).cloned();
+            let Some(t) = st.beacons.get_mut(&k) else { continue };
+            let room = Self::resolve_beacon(t, now).0;
+            let mut scanners: Vec<(String, f64, u64)> = t
+                .rooms
+                .iter()
+                .map(|(name, r)| (name.clone(), (r.rssi * 10.0).round() / 10.0, now.saturating_duration_since(r.seen).as_secs()))
+                .collect();
+            scanners.sort_by(|a, b| b.1.total_cmp(&a.1));
+            people.push(json!({
+                "beacon": k,
+                "person": person,
+                "room": room,
+                "last_heard_s": t.last_any.map(|ts| now.saturating_duration_since(ts).as_secs()),
+                "scanners": scanners
+                    .into_iter()
+                    .map(|(room, rssi, age_s)| json!({
+                        "room": room,
+                        "rssi": rssi,
+                        "age_s": age_s,
+                        "fresh": age_s <= STALE_AFTER.as_secs(),
+                    }))
+                    .collect::<Vec<_>>(),
+            }));
+        }
+        json!({ "people": people })
+    }
+
     fn occupants(st: &mut StateInner, now: Instant) -> HashMap<String, String> {
         let keys: Vec<String> = st.beacons.keys().cloned().collect();
         let mut out = HashMap::new();
@@ -556,6 +597,10 @@ struct PresenceQuery {
     /// Events stream only: also send a snapshot every 10 s (signal readings).
     #[serde(default)]
     live: Option<u8>,
+    /// `all=1`: every tracked phone with its scanner readings instead of one
+    /// phone's snapshot (Home Arbitrator's "who is where" view).
+    #[serde(default)]
+    all: Option<u8>,
 }
 
 #[derive(Deserialize)]
@@ -590,6 +635,9 @@ async fn get_presence(
     }
     if let (Some(b), Some(p)) = (q.beacon.as_deref(), q.person.as_deref().filter(|p| !p.trim().is_empty())) {
         v.presence.register_person(b, p);
+    }
+    if q.all == Some(1) {
+        return Json(v.presence.people()).into_response();
     }
     Json(v.presence.snapshot(q.beacon.as_deref())).into_response()
 }
@@ -865,5 +913,27 @@ mod tests {
         assert_eq!(cleared[0].person.as_deref(), Some("Sarah"));
         assert_eq!(p.room_for_at(Some("3333-4444"), t0 + Duration::from_secs(120)), None);
         assert_eq!(p.room_for_at(Some("1111-2222"), t0 + Duration::from_secs(120)).as_deref(), Some("Office"));
+    }
+
+    #[test]
+    fn people_lists_every_phone_with_its_scanners() {
+        let p = Presence::new_for_test();
+        let t0 = Instant::now();
+        p.register_person("1111-2222", "Enoch");
+        p.record_at("1111-2222", "Office", -54.0, 0.0, t0);
+        p.record_at("1111-2222", "Loft", -80.0, 0.0, t0);
+        p.record_at("3333-4444", "Kitchen", -60.0, 0.0, t0);
+
+        let v = p.people_at(t0 + Duration::from_secs(40));
+        let people = v["people"].as_array().unwrap();
+        assert_eq!(people.len(), 2);
+        assert_eq!(people[0]["person"], "Enoch");
+        assert_eq!(people[0]["room"], "Office");
+        assert_eq!(people[0]["scanners"][0]["room"], "Office");
+        assert_eq!(people[0]["scanners"][1]["room"], "Loft");
+        assert_eq!(people[0]["scanners"][0]["fresh"], false);
+        assert_eq!(people[0]["last_heard_s"], 40);
+        assert!(people[1]["person"].is_null());
+        assert_eq!(people[1]["room"], "Kitchen");
     }
 }
