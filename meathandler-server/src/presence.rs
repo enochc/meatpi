@@ -24,6 +24,11 @@
 //! between rooms on its floor, and one that has only moves to a room on
 //! another floor: above it after climbing, below it after going down, when
 //! the floors' levels are known.
+//!
+//! Neither gate can trap a phone in the wrong room: a room that beats the
+//! current one by [OVERRIDE_DB] (or is heard while the current room isn't) for
+//! [OVERRIDE_FOR] wins anyway, and `POST /api/voice/presence/here` sets the
+//! room by hand and restarts the stairs count from there.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -75,6 +80,12 @@ const MOVING_EXPIRES: Duration = Duration::from_secs(150);
 /// Climbing at least this far (in metres, either way) counts as taking the
 /// stairs. A storey is about 3 m; the phone may miss the first steps.
 const FLOOR_CHANGE_M: f64 = 1.8;
+/// A room this much louder than the current one (or heard at all while the
+/// current room isn't) for [OVERRIDE_FOR] wins even past the motion and floor
+/// gates, so a wrong room or floor corrects itself. Far above the few dB of
+/// noise that used to flip rooms.
+const OVERRIDE_DB: f64 = 12.0;
+const OVERRIDE_FOR: Duration = Duration::from_secs(20);
 /// Room floors are fetched again after this long (or after an edit passes
 /// through to Arbitrator), and only when a phone reports motion, so an idle
 /// house sends no requests.
@@ -145,6 +156,8 @@ struct BeaconTracker {
     /// The phone's climb when it entered its current room (0 at walk start), so
     /// stairs are measured from the floor it is on now.
     climb_at_room: f64,
+    /// A room far louder than the current one, and since when (see [OVERRIDE_DB]).
+    overriding: Option<(String, Instant)>,
 }
 
 #[derive(Debug, Default)]
@@ -220,6 +233,7 @@ impl Presence {
                     last_any: None,
                     motion: None,
                     climb_at_room: 0.0,
+                    overriding: None,
                 },
             );
         }
@@ -680,6 +694,31 @@ impl Presence {
             .filter(|(_, r)| now.saturating_duration_since(r.seen) <= STALE_AFTER)
             .map(|(k, r)| (k.clone(), (r.rssi * 10.0).round() / 10.0))
             .collect();
+
+        // Way out of a wrong room: overwhelming, lasting evidence for another
+        // room wins whatever the gates below say.
+        let top = fresh.iter().max_by(|a, b| a.1.total_cmp(b.1)).map(|(k, v)| (k.clone(), *v));
+        match (st.current.clone(), top) {
+            (Some(cur), Some((room, rssi))) if room != cur => {
+                let cur_rssi = fresh.get(&cur).copied().unwrap_or(MIN_RSSI);
+                if rssi >= cur_rssi + OVERRIDE_DB {
+                    match &st.overriding {
+                        Some((r, since)) if r == &room && now.saturating_duration_since(*since) >= OVERRIDE_FOR => {
+                            st.current = Some(room);
+                            st.pending = None;
+                            st.overriding = None;
+                            return Self::settle(st, prev, fresh);
+                        }
+                        Some((r, _)) if r == &room => {}
+                        _ => st.overriding = Some((room, now)),
+                    }
+                } else {
+                    st.overriding = None;
+                }
+            }
+            _ => st.overriding = None,
+        }
+
         // Floor gate: rooms this phone can't have reached without (or with)
         // the stairs drop out of the running. After the stairs that includes
         // the current room, so the switch to the new floor needs no margin.
@@ -755,13 +794,63 @@ impl Presence {
             },
         }
 
+        Self::settle(st, prev, fresh)
+    }
+
+    /// After a room change, measure stairs from the new room's floor.
+    fn settle(
+        st: &mut BeaconTracker,
+        prev: Option<String>,
+        fresh: HashMap<String, f64>,
+    ) -> (Option<String>, bool, HashMap<String, f64>) {
         if st.current != prev {
-            // Stairs are now measured from the new room's floor.
+            st.overriding = None;
             if let Some(climb) = st.motion.and_then(|m| m.climb) {
                 st.climb_at_room = climb;
             }
         }
         (st.current.clone(), st.current != prev, fresh)
+    }
+
+    /// "I'm here": put `beacon` in `room` now, whatever the scanners say, and
+    /// count stairs from here. Returns `None` for an empty room name.
+    pub fn set_room_at(&self, beacon: &str, room: &str, now: Instant) -> Option<Update> {
+        let b = norm_beacon(beacon);
+        let room = room.trim();
+        if room.is_empty() || room.len() > 60 {
+            return None;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let st = &mut *st;
+        let t = st.beacons.entry(b.clone()).or_default();
+        let before = t.current.replace(room.to_string());
+        t.pending = None;
+        t.overriding = None;
+        t.climb_at_room = t.motion.and_then(|m| m.climb).unwrap_or(0.0);
+        let changed = before.as_deref() != Some(room);
+        if changed {
+            Self::log_change(st, now, &b, before, Some(room.to_string()));
+            self.persist(st);
+        }
+        let scanners = st.beacons.get(&b).map(|t| {
+            t.rooms
+                .iter()
+                .filter(|(_, r)| now.saturating_duration_since(r.seen) <= STALE_AFTER)
+                .map(|(k, r)| (k.clone(), (r.rssi * 10.0).round() / 10.0))
+                .collect()
+        });
+        let person = st.names.get(&b).cloned();
+        let others_in_room = Self::others_in_room(st, &b, Some(room), now);
+        let occupants = Self::occupants(st, now);
+        Some(Update {
+            beacon: b,
+            person,
+            room: Some(room.to_string()),
+            changed,
+            scanners: scanners.unwrap_or_default(),
+            occupants,
+            others_in_room,
+        })
     }
 
     fn persist(&self, st: &StateInner) {
@@ -944,6 +1033,7 @@ pub fn routes() -> Router<Arc<Voice>> {
         .route("/api/voice/presence/register", post(register_presence))
         .route("/api/voice/presence/away", post(post_away))
         .route("/api/voice/presence/motion", post(post_motion))
+        .route("/api/voice/presence/here", post(post_here))
         .route("/api/voice/presence/events", get(presence_events))
 }
 
@@ -980,6 +1070,12 @@ struct RegisterRequest {
 #[derive(Deserialize)]
 struct AwayRequest {
     beacon: String,
+}
+
+#[derive(Deserialize)]
+struct HereRequest {
+    beacon: String,
+    room: String,
 }
 
 #[derive(Deserialize)]
@@ -1041,6 +1137,23 @@ async fn post_away(
         push_to_ha(v, upd);
     }
     Json(json!({ "ok": true, "changed": changed })).into_response()
+}
+
+/// `POST /api/voice/presence/here {beacon, room}`: a person says which room
+/// they are in. Corrects a wrong room right away; the stairs count restarts.
+async fn post_here(State(v): State<Arc<Voice>>, headers: HeaderMap, Json(req): Json<HereRequest>) -> Response {
+    if !authorized(&v, &headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    let Some(upd) = v.presence.set_room_at(&req.beacon, &req.room, Instant::now()) else {
+        return (StatusCode::BAD_REQUEST, "room must be 1-60 characters").into_response();
+    };
+    let room = upd.room.clone();
+    if upd.changed {
+        tracing::info!(beacon = %upd.beacon, person = ?upd.person, room = ?upd.room, "presence: room set by hand");
+        push_to_ha(v.clone(), upd);
+    }
+    Json(json!({ "ok": true, "room": room })).into_response()
 }
 
 /// `POST /api/voice/presence/motion {beacon, moving}`: the phone started or
@@ -1361,7 +1474,7 @@ mod tests {
             p.record_at(b, "Family Room", -60.0, 0.0, t0 + Duration::from_secs(s));
             assert_eq!(u.room.as_deref(), Some("Family Room"));
         }
-        // Even when Family Room stops hearing it altogether.
+        // Even when Family Room stops hearing it (until the override, 20 s on).
         let u = p.record_at(b, "Loft", -50.0, 0.0, t0 + Duration::from_secs(60));
         assert_eq!(u.room.as_deref(), Some("Family Room"));
         assert_eq!(p.people_at(t0 + Duration::from_secs(60))["people"][0]["motion"]["state"], "still");
@@ -1514,5 +1627,46 @@ mod tests {
         assert_eq!(m.len(), 3);
         assert_eq!(m["den"], FloorInfo { id: "1".into(), level: Some(0) });
         assert_eq!(m["Loft"].level, Some(1));
+    }
+
+    #[test]
+    fn a_wrong_room_corrects_itself_past_the_gates() {
+        let p = Presence::new_for_test();
+        let t0 = Instant::now();
+        p.set_floors(parse_room_floors("Loft=2,Family Room=1").unwrap(), t0);
+        let b = "1111-2222";
+        // Wrongly placed in the Loft while actually sitting in the Family Room.
+        p.record_at(b, "Loft", -70.0, 0.0, t0);
+        p.set_motion_at(b, Some(false), Some(0.0), t0);
+        let mut room = None;
+        for s in 1..=25 {
+            let at = t0 + Duration::from_secs(s);
+            p.record_at(b, "Loft", -85.0, 0.0, at);
+            room = p.record_at(b, "Family Room", -55.0, 0.0, at).room;
+            if s < 20 {
+                assert_eq!(room.as_deref(), Some("Loft"), "not before {OVERRIDE_FOR:?} at {s}s");
+            }
+        }
+        assert_eq!(room.as_deref(), Some("Family Room"));
+    }
+
+    #[test]
+    fn im_here_sets_the_room_and_restarts_the_stairs_count() {
+        let p = Presence::new_for_test();
+        let t0 = Instant::now();
+        p.set_floors(parse_room_floors("Loft=2,Master Bedroom=2,Family Room=1").unwrap(), t0);
+        let b = "1111-2222";
+        p.record_at(b, "Loft", -60.0, 0.0, t0);
+        p.set_motion_at(b, Some(true), Some(0.0), t0);
+        p.set_motion_at(b, Some(true), Some(-3.0), t0 + Duration::from_secs(3));
+        let u = p.set_room_at(b, "Family Room", t0 + Duration::from_secs(4)).unwrap();
+        assert!(u.changed);
+        assert_eq!(u.room.as_deref(), Some("Family Room"));
+        // Walking on with no more stairs: only Family Room's floor counts.
+        p.record_at(b, "Master Bedroom", -50.0, 0.0, t0 + Duration::from_secs(5));
+        let u = p.record_at(b, "Master Bedroom", -50.0, 0.0, t0 + Duration::from_secs(8));
+        assert_eq!(u.room.as_deref(), Some("Family Room"));
+        assert!(p.set_room_at(b, " ", t0).is_none());
+        assert_eq!(p.people_at(t0 + Duration::from_secs(8))["changes"][0]["to"], "Family Room");
     }
 }
