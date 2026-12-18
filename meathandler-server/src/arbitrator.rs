@@ -4,7 +4,10 @@
 //! Off unless `MH_ARBITRATOR_URL` is set (e.g. `http://127.0.0.1:<port>`). Then:
 //!
 //! - `/v1/*` is forwarded as-is, so Arbitrator's own clients reach it through
-//!   MeatHandler's TLS with their own Arbitrator tokens.
+//!   MeatHandler's TLS with their own Arbitrator tokens. Alexa's signature
+//!   headers go along too, so Arbitrator's `/v1/alexa` can check that a
+//!   request really came from Amazon (it checks the exact body, which is
+//!   passed through byte for byte).
 //! - The phone's voice routes (`/api/voice`, `/api/voice/refresh`,
 //!   `/api/voice/rooms`, `/api/voice/facts`) still check `MH_VOICE_TOKEN`
 //!   here, still resolve the room from BLE presence here, and are then sent to
@@ -129,6 +132,9 @@ where
     }
 }
 
+/// Headers Alexa signs its requests with (Arbitrator's `/v1/alexa`).
+const ALEXA_HEADERS: [&str; 2] = ["SignatureCertChainUrl", "Signature-256"];
+
 /// `/v1/*`, passed through with the caller's own Authorization.
 pub fn router(a: Arbitrator) -> Router {
     tracing::info!(url = %a.url, "forwarding /v1 to Arbitrator");
@@ -149,6 +155,10 @@ async fn pass_through(
     let auth = get(header::AUTHORIZATION).unwrap_or_default();
     let content_type = get(header::CONTENT_TYPE);
     let if_none_match = get(header::IF_NONE_MATCH);
+    let alexa: Vec<(&'static str, String)> = ALEXA_HEADERS
+        .iter()
+        .filter_map(|&name| headers.get(name).and_then(|v| v.to_str().ok()).map(|v| (name, v.to_string())))
+        .collect();
     // A room or floor edit from the app: room presence reloads floors on the next walk.
     if method != Method::GET && (uri.path().starts_with("/v1/rooms/") || uri.path().starts_with("/v1/floors")) {
         crate::presence::FLOORS_EDITED.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -160,6 +170,9 @@ async fn pass_through(
         }
         if let Some(e) = &if_none_match {
             extra.push(("If-None-Match", e));
+        }
+        for (k, v) in &alexa {
+            extra.push((k, v));
         }
         let body = (!body.is_empty()).then_some(&body[..]);
         a.call(method.as_str(), &path, Some(&auth), &extra, body, Duration::from_secs(120))
