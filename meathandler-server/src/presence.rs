@@ -9,6 +9,13 @@
 //! indefinitely until another room's scanner hears them OR Home Assistant's
 //! `person.*` entity reports them away from `"home"` (or their phone reports
 //! leaving home Wi-Fi).
+//!
+//! Motion gate: the phone app reports whether it is moving (steps or
+//! significant motion) with `POST /api/voice/presence/motion`. While the phone
+//! says it is still, its room never changes, so small signal swings between two
+//! nearby scanners can't flip it back and forth. While it is moving, the usual
+//! quick switch applies. A phone that never reports motion (older app, no
+//! step sensor) keeps the plain signal-strength behaviour.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -53,6 +60,24 @@ const MAX_BEACONS: usize = 64;
 const MAX_SCANNERS: usize = 32;
 /// Recent room changes kept for `?all=1`.
 const MAX_CHANGES: usize = 30;
+/// A "moving" report counts for this long. The app repeats it about once a
+/// minute while the person keeps walking and sends "still" when they stop, so
+/// this only matters when that "still" report is lost.
+const MOVING_EXPIRES: Duration = Duration::from_secs(150);
+
+/// What the phone last said about its own motion.
+#[derive(Debug, Clone, Copy)]
+struct Motion {
+    moving: bool,
+    at: Instant,
+}
+
+impl Motion {
+    /// The room may change: the phone is moving, or said so recently enough.
+    fn allows_switch(&self, now: Instant) -> bool {
+        self.moving && now.saturating_duration_since(self.at) <= MOVING_EXPIRES
+    }
+}
 
 /// The last report one scanner sent, so a scanner that never reports stands out.
 #[derive(Debug, Clone)]
@@ -84,6 +109,8 @@ struct BeaconTracker {
     current: Option<String>,
     pending: Option<(String, Instant)>,
     last_any: Option<Instant>,
+    /// `None` until the phone reports motion; then room changes need it moving.
+    motion: Option<Motion>,
 }
 
 #[derive(Debug, Default)]
@@ -152,6 +179,7 @@ impl Presence {
                     current: Some(rm),
                     pending: None,
                     last_any: None,
+                    motion: None,
                 },
             );
         }
@@ -266,6 +294,27 @@ impl Presence {
             occupants,
             others_in_room,
         }
+    }
+
+    /// Record whether `beacon`'s phone is moving. `None` means the phone can't
+    /// tell (no step sensor or no permission): back to signal strength alone.
+    /// Returns true when that is a change from what it last said.
+    pub fn set_motion_at(&self, beacon: &str, moving: Option<bool>, now: Instant) -> bool {
+        let b = norm_beacon(beacon);
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if !st.beacons.contains_key(&b) && st.beacons.len() >= MAX_BEACONS {
+            // Only phones the scanners already hear (or named ones) are tracked.
+            if !st.names.contains_key(&b) {
+                return false;
+            }
+        }
+        let t = st.beacons.entry(b).or_default();
+        let before = t.motion.map(|m| m.moving);
+        t.motion = moving.map(|moving| Motion { moving, at: now });
+        if moving == Some(false) {
+            t.pending = None;
+        }
+        before != moving
     }
 
     /// Mark `beacon` as away (called when Home Assistant `person.*` leaves home
@@ -390,7 +439,7 @@ impl Presence {
                     .map(|(k, _)| k)
             });
 
-        let (room, scanners, person) = match target_key.as_ref().and_then(|k| st.beacons.get_mut(k).map(|t| (k.clone(), t))) {
+        let (room, scanners, person, motion) = match target_key.as_ref().and_then(|k| st.beacons.get_mut(k).map(|t| (k.clone(), t))) {
             Some((k, t)) => {
                 let (rm, _, _) = Self::resolve_beacon(t, now);
                 let sc: serde_json::Map<String, Value> = t
@@ -408,9 +457,10 @@ impl Presence {
                         )
                     })
                     .collect();
-                (rm, sc, st.names.get(&k).cloned())
+                let motion = motion_json(t.motion, now);
+                (rm, sc, st.names.get(&k).cloned(), motion)
             }
-            None => (None, serde_json::Map::new(), target_key.as_ref().and_then(|k| st.names.get(k).cloned())),
+            None => (None, serde_json::Map::new(), target_key.as_ref().and_then(|k| st.names.get(k).cloned()), Value::Null),
         };
 
         json!({
@@ -420,6 +470,7 @@ impl Presence {
             "entity_id": person.as_deref().map(person_entity_id).unwrap_or_else(|| self.entity_id.clone()),
             "scanners": scanners,
             "occupants": occupants,
+            "motion": motion,
         })
     }
 
@@ -450,6 +501,7 @@ impl Presence {
                 "person": person,
                 "room": room,
                 "last_heard_s": t.last_any.map(|ts| now.saturating_duration_since(ts).as_secs()),
+                "motion": motion_json(t.motion, now),
                 "scanners": scanners
                     .into_iter()
                     .map(|(room, rssi, age_s)| json!({
@@ -551,6 +603,12 @@ impl Presence {
             .map(|(k, v)| (k.clone(), *v))
             .unwrap();
 
+        // Motion gate: a phone that says it is still keeps its room.
+        if st.current.is_some() && st.motion.is_some_and(|m| !m.allows_switch(now)) {
+            st.pending = None;
+            return (st.current.clone(), st.current != prev, fresh);
+        }
+
         match st.current.clone() {
             None => {
                 st.current = Some(best_room);
@@ -621,6 +679,18 @@ pub fn sync_away_with_ha(v: &Arc<Voice>) {
     }
 }
 
+/// `"moving"`, `"still"` (a stale "moving" counts as still) or `null` when the
+/// phone never reported motion, plus how long ago it last reported.
+fn motion_json(m: Option<Motion>, now: Instant) -> Value {
+    match m {
+        None => Value::Null,
+        Some(m) => json!({
+            "state": if m.allows_switch(now) { "moving" } else { "still" },
+            "age_s": now.saturating_duration_since(m.at).as_secs(),
+        }),
+    }
+}
+
 fn norm_beacon(s: &str) -> String {
     let t = s.trim().to_lowercase();
     if t.is_empty() { "default".to_string() } else { t.chars().take(48).collect() }
@@ -664,6 +734,7 @@ pub fn routes() -> Router<Arc<Voice>> {
         .route("/api/voice/presence", get(get_presence).post(post_presence))
         .route("/api/voice/presence/register", post(register_presence))
         .route("/api/voice/presence/away", post(post_away))
+        .route("/api/voice/presence/motion", post(post_motion))
         .route("/api/voice/presence/events", get(presence_events))
 }
 
@@ -700,6 +771,14 @@ struct RegisterRequest {
 #[derive(Deserialize)]
 struct AwayRequest {
     beacon: String,
+}
+
+#[derive(Deserialize)]
+struct MotionRequest {
+    beacon: String,
+    /// `null`: this phone can't detect motion.
+    #[serde(default)]
+    moving: Option<bool>,
 }
 
 async fn get_presence(
@@ -750,6 +829,23 @@ async fn post_away(
         push_to_ha(v, upd);
     }
     Json(json!({ "ok": true, "changed": changed })).into_response()
+}
+
+/// `POST /api/voice/presence/motion {beacon, moving}`: the phone started or
+/// stopped moving (`moving: null` when it can't tell). Sent only on changes (plus about once a minute while still
+/// walking), so it costs a few tiny requests per walk between rooms.
+async fn post_motion(
+    State(v): State<Arc<Voice>>,
+    headers: HeaderMap,
+    Json(req): Json<MotionRequest>,
+) -> Response {
+    if !authorized(&v, &headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    if v.presence.set_motion_at(&req.beacon, req.moving, Instant::now()) {
+        tracing::debug!(beacon = %norm_beacon(&req.beacon), moving = ?req.moving, "presence: motion");
+    }
+    Json(json!({ "ok": true, "moving": req.moving })).into_response()
 }
 
 async fn post_presence(
@@ -1031,5 +1127,67 @@ mod tests {
         let v = p.people_at(t0 + Duration::from_secs(41));
         assert_eq!(v["changes"][0]["from"], "Office");
         assert!(v["changes"][0]["to"].is_null());
+    }
+
+    #[test]
+    fn still_phone_keeps_its_room_even_when_another_scanner_is_louder() {
+        let p = Presence::new_for_test();
+        let t0 = Instant::now();
+        let b = "1111-2222";
+        p.record_at(b, "Family Room", -60.0, 0.0, t0);
+        assert!(p.set_motion_at(b, Some(false), t0));
+        // Loft is 10 dB louder for a long time, but the phone is sitting still.
+        for s in 1..20 {
+            let u = p.record_at(b, "Loft", -50.0, 0.0, t0 + Duration::from_secs(s));
+            p.record_at(b, "Family Room", -60.0, 0.0, t0 + Duration::from_secs(s));
+            assert_eq!(u.room.as_deref(), Some("Family Room"));
+        }
+        // Even when Family Room stops hearing it altogether.
+        let u = p.record_at(b, "Loft", -50.0, 0.0, t0 + Duration::from_secs(60));
+        assert_eq!(u.room.as_deref(), Some("Family Room"));
+        assert_eq!(p.people_at(t0 + Duration::from_secs(60))["people"][0]["motion"]["state"], "still");
+        // The phone lost its step sensor permission: plain signal strength again.
+        assert!(p.set_motion_at(b, None, t0 + Duration::from_secs(61)));
+        p.record_at(b, "Loft", -50.0, 0.0, t0 + Duration::from_secs(62));
+        let u = p.record_at(b, "Loft", -50.0, 0.0, t0 + Duration::from_secs(65));
+        assert_eq!(u.room.as_deref(), Some("Loft"));
+    }
+
+    #[test]
+    fn moving_phone_switches_as_fast_as_before() {
+        let p = Presence::new_for_test();
+        let t0 = Instant::now();
+        let b = "1111-2222";
+        p.record_at(b, "Family Room", -60.0, 0.0, t0);
+        p.set_motion_at(b, Some(false), t0);
+        assert!(p.set_motion_at(b, Some(true), t0 + Duration::from_secs(10)));
+        assert!(!p.set_motion_at(b, Some(true), t0 + Duration::from_secs(10)), "repeat is not a change");
+        let u = p.record_at(b, "Loft", -45.0, 0.0, t0 + Duration::from_secs(11));
+        assert_eq!(u.room.as_deref(), Some("Family Room"), "hold time still applies");
+        let u = p.record_at(b, "Loft", -45.0, 0.0, t0 + Duration::from_secs(13));
+        assert_eq!(u.room.as_deref(), Some("Loft"));
+        assert!(u.changed);
+    }
+
+    #[test]
+    fn lost_still_report_expires_moving() {
+        let p = Presence::new_for_test();
+        let t0 = Instant::now();
+        let b = "1111-2222";
+        p.record_at(b, "Family Room", -60.0, 0.0, t0);
+        p.set_motion_at(b, Some(true), t0);
+        let later = t0 + MOVING_EXPIRES + Duration::from_secs(1);
+        p.record_at(b, "Loft", -45.0, 0.0, later);
+        let u = p.record_at(b, "Loft", -45.0, 0.0, later + Duration::from_secs(5));
+        assert_eq!(u.room.as_deref(), Some("Family Room"));
+    }
+
+    #[test]
+    fn still_phone_with_no_room_yet_still_gets_one() {
+        let p = Presence::new_for_test();
+        let t0 = Instant::now();
+        p.set_motion_at("1111-2222", Some(false), t0);
+        let u = p.record_at("1111-2222", "Office", -60.0, 0.0, t0);
+        assert_eq!(u.room.as_deref(), Some("Office"));
     }
 }
