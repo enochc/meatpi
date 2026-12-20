@@ -115,8 +115,6 @@ pub struct Voice {
     assist: bool,
     /** Which of the model's spoken answers to use (MH_ANSWER_RULES, see house.rs). */
     rules: AnswerRulesFile,
-    /** BLE room presence from Pi scanners (see presence.rs). */
-    pub(crate) presence: crate::presence::Presence,
     /** Home Arbitrator, when voice is handed to it (MH_ARBITRATOR_URL and MH_ARBITRATOR_TOKEN). */
     pub(crate) arbitrator: Option<Arbitrator>,
 }
@@ -183,7 +181,6 @@ impl Voice {
             rules: AnswerRulesFile::open(
                 std::env::var("MH_ANSWER_RULES").unwrap_or_else(|_| "answer-rules.json".into()).into(),
             ),
-            presence: crate::presence::Presence::from_env(),
             arbitrator,
         })
     }
@@ -225,9 +222,6 @@ struct VoiceRequest {
     /// The phone's HomeVoice BLE beacon ID (e.g. "7a3f-19b2"), if any.
     #[serde(default)]
     beacon: Option<String>,
-    /// Optional person name configured in the phone app.
-    #[serde(default)]
-    person: Option<String>,
 }
 
 async fn handle(State(v): State<Arc<Voice>>, headers: HeaderMap, Json(req): Json<VoiceRequest>) -> Response {
@@ -238,18 +232,13 @@ async fn handle(State(v): State<Arc<Voice>>, headers: HeaderMap, Json(req): Json
     if text.is_empty() || text.len() > 500 {
         return (StatusCode::BAD_REQUEST, "text must be 1-500 characters").into_response();
     }
-    if let (Some(b), Some(p)) = (req.beacon.as_deref(), req.person.as_deref().filter(|p| !p.trim().is_empty())) {
-        v.presence.register_person(b, p);
-    }
     // Everything below blocks (ureq), so run it off the async workers.
-    // If the phone didn't send a room, look up that phone's BLE presence room.
-    let room = req
-        .room
-        .map(|r| r.trim().to_string())
-        .filter(|r| !r.is_empty() && r.len() <= 60)
-        .or_else(|| v.presence.room_for(req.beacon.as_deref()));
+    let room = req.room.map(|r| r.trim().to_string()).filter(|r| !r.is_empty() && r.len() <= 60);
     if v.arbitrator.is_some() {
-        let body = json!({ "text": text, "room": room }).to_string();
+        // Arbitrator tracks room presence: without a room it uses the room
+        // it has this phone's beacon in.
+        let beacon = req.beacon.as_deref().map(str::trim).filter(|b| !b.is_empty());
+        let body = json!({ "text": text, "room": room, "beacon": beacon }).to_string();
         return crate::arbitrator::forward(move || {
             let a = v.arbitrator.as_ref().expect("checked");
             a.call("POST", "/v1/voice", None, &[("Content-Type", "application/json")], Some(body.as_bytes()), VOICE_TIMEOUT)
@@ -1172,22 +1161,15 @@ impl Voice {
     }
 }
 
-/// Background loop: load the devices once, keep the LLM warm, and check Home
-/// Assistant `person.*` away states for quiet room-presence beacons.
+/// Background loop: load the devices once and keep the LLM warm. Not
+/// needed when Arbitrator runs voice: it has the devices and warms the LLM.
 fn keep_warm(v: &Arc<Voice>) {
+    if v.arbitrator.is_some() {
+        return;
+    }
     let mut last_try: Option<Instant> = None;
-    let mut last_person_check: Option<Instant> = None;
     let mut was_up = false;
     loop {
-        if v.arbitrator.is_some() {
-            // Arbitrator has the devices and warms the LLM; only presence is left here.
-            if last_person_check.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
-                crate::presence::sync_away_with_ha(v);
-                last_person_check = Some(Instant::now());
-            }
-            std::thread::sleep(HEALTH_EVERY);
-            continue;
-        }
         let have_devices = !v.entities.lock().unwrap_or_else(|p| p.into_inner()).is_empty();
         if !have_devices && last_try.is_none_or(|t| t.elapsed() >= ENTITY_RETRY) {
             match v.refresh_entities() {
@@ -1196,10 +1178,6 @@ fn keep_warm(v: &Arc<Voice>) {
                 Err(e) => tracing::warn!("voice: could not list Home Assistant entities, retrying in 30 s: {e:#}"),
             }
             last_try = Some(Instant::now());
-        }
-        if last_person_check.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
-            crate::presence::sync_away_with_ha(v);
-            last_person_check = Some(Instant::now());
         }
         let up = v.llm_healthy();
         if up && !was_up {

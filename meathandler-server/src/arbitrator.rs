@@ -10,12 +10,14 @@
 //!   passed through byte for byte).
 //! - The phone's voice routes (`/api/voice`, `/api/voice/refresh`,
 //!   `/api/voice/rooms`, `/api/voice/facts`) still check `MH_VOICE_TOKEN`
-//!   here, still resolve the room from BLE presence here, and are then sent to
-//!   Arbitrator's `/v1/voice...` with `MH_ARBITRATOR_TOKEN`. The phone app
-//!   needs no change. See voice.rs.
+//!   here and are then sent to Arbitrator's `/v1/voice...` with
+//!   `MH_ARBITRATOR_TOKEN`, with the phone's beacon so Arbitrator can look up
+//!   its room. The phone app needs no change. See voice.rs.
+//! - Room presence (`/api/voice/presence...`, the scanners and the older
+//!   phone app) is passed on the same way. See presence.rs.
 //!
-//! Automations and presence stay in MeatHandler. Unset `MH_ARBITRATOR_URL` to
-//! go back to MeatHandler's own voice pipeline.
+//! Automations stay in MeatHandler. Unset `MH_ARBITRATOR_URL` to go back to
+//! MeatHandler's own voice pipeline (without room presence).
 
 use std::{io::Read, sync::Arc, time::Duration};
 
@@ -159,10 +161,6 @@ async fn pass_through(
         .iter()
         .filter_map(|&name| headers.get(name).and_then(|v| v.to_str().ok()).map(|v| (name, v.to_string())))
         .collect();
-    // A room or floor edit from the app: room presence reloads floors on the next walk.
-    if method != Method::GET && (uri.path().starts_with("/v1/rooms/") || uri.path().starts_with("/v1/floors")) {
-        crate::presence::FLOORS_EDITED.store(true, std::sync::atomic::Ordering::Relaxed);
-    }
     forward(move || {
         let mut extra: Vec<(&str, &str)> = Vec::new();
         if let Some(c) = &content_type {
