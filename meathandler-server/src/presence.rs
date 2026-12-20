@@ -92,6 +92,10 @@ const OVERRIDE_FOR: Duration = Duration::from_secs(20);
 const FLOORS_MAX_AGE: Duration = Duration::from_secs(3600);
 /// Rooms whose floor is remembered (scanner room names plus HA area names/ids).
 const MAX_FLOOR_ROOMS: usize = 128;
+/// A phone's "last seen" time is written to the beacons file at most this
+/// often while scanners keep hearing it, so the SD card sees a write every few
+/// minutes per phone, not one per report.
+const SEEN_SAVE_EVERY_S: u64 = 600;
 
 /// Set when a room or floor edit passes through `/v1` to Arbitrator, so the
 /// next walk loads the new floors.
@@ -158,6 +162,11 @@ struct BeaconTracker {
     climb_at_room: f64,
     /// A room far louder than the current one, and since when (see [OVERRIDE_DB]).
     overriding: Option<(String, Instant)>,
+    /// Wall-clock time (Unix seconds) a scanner last heard this phone. Kept in
+    /// the beacons file, so "last seen" survives a restart, unlike `last_any`.
+    seen_unix: Option<u64>,
+    /// `seen_unix` as last written to the beacons file.
+    seen_saved: Option<u64>,
 }
 
 #[derive(Debug, Default)]
@@ -182,6 +191,9 @@ struct PersistedBeacons {
     names: HashMap<String, String>,
     #[serde(default)]
     rooms: HashMap<String, String>,
+    /// beacon -> Unix seconds a scanner last heard it.
+    #[serde(default)]
+    seen: HashMap<String, u64>,
 }
 
 /// Thread-safe multi-person BLE room presence tracker.
@@ -221,21 +233,25 @@ impl Presence {
         let path: PathBuf = std::env::var("MH_BEACONS_FILE")
             .unwrap_or_else(|_| "presence-beacons.json".into())
             .into();
-        let persisted = load_persisted(&path);
-        let mut beacons = HashMap::new();
+        Self::load(entity_id, path)
+    }
+
+    /// Start from the beacons file at `path` (names, rooms, last-seen times).
+    fn load(entity_id: String, path: PathBuf) -> Self {
+        let mut persisted = load_persisted(&path);
+        let mut beacons: HashMap<String, BeaconTracker> = HashMap::new();
         for (b, rm) in persisted.rooms {
-            beacons.insert(
-                b,
-                BeaconTracker {
-                    rooms: HashMap::new(),
-                    current: Some(rm),
-                    pending: None,
-                    last_any: None,
-                    motion: None,
-                    climb_at_room: 0.0,
-                    overriding: None,
-                },
-            );
+            beacons.entry(b).or_default().current = Some(rm);
+        }
+        // Phones heard before but in no room now still show up with their
+        // last-seen time, so a stale one can be found and removed.
+        for (b, at) in persisted.seen.drain() {
+            if beacons.len() >= MAX_BEACONS && !beacons.contains_key(&b) {
+                continue;
+            }
+            let t = beacons.entry(b).or_default();
+            t.seen_unix = Some(at);
+            t.seen_saved = Some(at);
         }
         Self {
             entity_id,
@@ -330,12 +346,18 @@ impl Presence {
             }
             entry.seen = now;
             tracker.last_any = Some(now);
+            tracker.seen_unix = Some(unix_now());
         }
+        let seen_due = match (tracker.seen_unix, tracker.seen_saved) {
+            (Some(at), Some(saved)) => at.saturating_sub(saved) >= SEEN_SAVE_EVERY_S,
+            (Some(_), None) => true,
+            _ => false,
+        };
         let (resolved_room, changed, scanners) = Self::resolve_beacon(tracker, &st.floors, now);
         if resolved_room != before {
             Self::log_change(st, now, &b, before, resolved_room.clone());
         }
-        if changed {
+        if changed || seen_due {
             self.persist(st);
         }
         let person = st.names.get(&b).cloned();
@@ -429,7 +451,7 @@ impl Presence {
         let changed = left.is_some();
         if changed {
             Self::log_change(&mut st, now, &b, left, None);
-            self.persist(&st);
+            self.persist(&mut st);
         }
         let person = st.names.get(&b).cloned();
         let occupants = Self::occupants(&mut st, now);
@@ -586,6 +608,7 @@ impl Presence {
         let st = &mut *st;
         let mut keys: Vec<String> = st.beacons.keys().cloned().collect();
         keys.sort();
+        let wall = unix_now();
         let mut people = Vec::with_capacity(keys.len());
         for k in keys {
             let person = st.names.get(&k).cloned();
@@ -601,7 +624,12 @@ impl Presence {
                 "beacon": k,
                 "person": person,
                 "room": room,
-                "last_heard_s": t.last_any.map(|ts| now.saturating_duration_since(ts).as_secs()),
+                // Since this start when heard since; otherwise from the saved
+                // wall-clock time, so phones from before a restart keep theirs.
+                "last_heard_s": t
+                    .last_any
+                    .map(|ts| now.saturating_duration_since(ts).as_secs())
+                    .or_else(|| t.seen_unix.map(|at| wall.saturating_sub(at))),
                 "motion": motion_json(t.motion, now),
                 "scanners": scanners
                     .into_iter()
@@ -853,14 +881,38 @@ impl Presence {
         })
     }
 
-    fn persist(&self, st: &StateInner) {
+    /// Forget a phone: its name, room, last-seen time and recent moves. A
+    /// phone that is still around shows up again the next time a scanner
+    /// hears it, without its name until it registers again. Returns false
+    /// when the phone wasn't known.
+    pub fn forget(&self, beacon: &str) -> bool {
+        let b = norm_beacon(beacon);
+        if b.is_empty() {
+            return false;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let st = &mut *st;
+        let known = st.beacons.remove(&b).is_some() | st.names.remove(&b).is_some();
+        st.changes.retain(|c| c.beacon != b);
+        if known {
+            self.persist(st);
+        }
+        known
+    }
+
+    fn persist(&self, st: &mut StateInner) {
+        for t in st.beacons.values_mut() {
+            t.seen_saved = t.seen_unix;
+        }
         let Some(ref file) = self.names_file else { return };
         let rooms: HashMap<String, String> = st
             .beacons
             .iter()
             .filter_map(|(k, t)| t.current.as_ref().map(|r| (k.clone(), r.clone())))
             .collect();
-        let data = PersistedBeacons { names: st.names.clone(), rooms };
+        let seen: HashMap<String, u64> =
+            st.beacons.iter().filter_map(|(k, t)| t.seen_unix.map(|at| (k.clone(), at))).collect();
+        let data = PersistedBeacons { names: st.names.clone(), rooms, seen };
         if let Ok(json) = serde_json::to_string_pretty(&data) {
             let _ = std::fs::write(file, json);
         }
@@ -1019,12 +1071,16 @@ pub fn person_entity_id(person: &str) -> String {
 fn load_persisted(path: &PathBuf) -> PersistedBeacons {
     let Ok(s) = std::fs::read_to_string(path) else { return PersistedBeacons::default() };
     if let Ok(p) = serde_json::from_str::<PersistedBeacons>(&s) {
-        if !p.names.is_empty() || !p.rooms.is_empty() {
+        if !p.names.is_empty() || !p.rooms.is_empty() || !p.seen.is_empty() {
             return p;
         }
     }
     let names: HashMap<String, String> = serde_json::from_str(&s).unwrap_or_default();
-    PersistedBeacons { names, rooms: HashMap::new() }
+    PersistedBeacons { names, ..Default::default() }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 pub fn routes() -> Router<Arc<Voice>> {
@@ -1034,6 +1090,7 @@ pub fn routes() -> Router<Arc<Voice>> {
         .route("/api/voice/presence/away", post(post_away))
         .route("/api/voice/presence/motion", post(post_motion))
         .route("/api/voice/presence/here", post(post_here))
+        .route("/api/voice/presence/forget", post(post_forget))
         .route("/api/voice/presence/events", get(presence_events))
 }
 
@@ -1069,6 +1126,11 @@ struct RegisterRequest {
 
 #[derive(Deserialize)]
 struct AwayRequest {
+    beacon: String,
+}
+
+#[derive(Deserialize)]
+struct ForgetRequest {
     beacon: String,
 }
 
@@ -1154,6 +1216,19 @@ async fn post_here(State(v): State<Arc<Voice>>, headers: HeaderMap, Json(req): J
         push_to_ha(v.clone(), upd);
     }
     Json(json!({ "ok": true, "room": room })).into_response()
+}
+
+/// `POST /api/voice/presence/forget {beacon}`: drop a phone from the list,
+/// such as one from an old app install that will never be heard again.
+async fn post_forget(State(v): State<Arc<Voice>>, headers: HeaderMap, Json(req): Json<ForgetRequest>) -> Response {
+    if !authorized(&v, &headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    let removed = v.presence.forget(&req.beacon);
+    if removed {
+        tracing::info!(beacon = %norm_beacon(&req.beacon), "presence: phone forgotten");
+    }
+    Json(json!({ "ok": true, "removed": removed })).into_response()
 }
 
 /// `POST /api/voice/presence/motion {beacon, moving}`: the phone started or
@@ -1418,6 +1493,42 @@ mod tests {
         assert_eq!(cleared[0].person.as_deref(), Some("Sarah"));
         assert_eq!(p.room_for_at(Some("3333-4444"), t0 + Duration::from_secs(120)), None);
         assert_eq!(p.room_for_at(Some("1111-2222"), t0 + Duration::from_secs(120)).as_deref(), Some("Office"));
+    }
+
+    #[test]
+    fn last_seen_survives_a_restart_and_forget_removes_the_phone() {
+        let path = std::env::temp_dir().join(format!("mh-beacons-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let p = Presence::load("sensor.x".into(), path.clone());
+        let t0 = Instant::now();
+        p.register_person("1111-2222", "Enoch");
+        p.record_at("1111-2222", "Office", -54.0, 0.0, t0);
+        p.register_person("3333-4444", "Old phone");
+        p.record_at("3333-4444", "Loft", -60.0, 0.0, t0);
+        p.mark_away("3333-4444");
+
+        // After a restart nothing has been heard yet, but both phones keep
+        // their last-seen time, including the one in no room.
+        let p = Presence::load("sensor.x".into(), path.clone());
+        let v = p.people();
+        let people = v["people"].as_array().unwrap();
+        assert_eq!(people.len(), 2);
+        assert!(people.iter().all(|x| x["last_heard_s"].as_u64().is_some_and(|s| s < 60)));
+        assert_eq!(people[1]["person"], "Old phone");
+        assert!(people[1]["room"].is_null());
+
+        assert!(p.forget("3333-4444"));
+        assert!(!p.forget("3333-4444"));
+        let v = p.people();
+        assert_eq!(v["people"].as_array().unwrap().len(), 1);
+        assert!(v["changes"].as_array().unwrap().iter().all(|c| c["beacon"] != "3333-4444"));
+
+        // And it stays gone after the next restart.
+        let p = Presence::load("sensor.x".into(), path.clone());
+        let v = p.people();
+        assert_eq!(v["people"].as_array().unwrap().len(), 1);
+        assert_eq!(v["people"][0]["person"], "Enoch");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
