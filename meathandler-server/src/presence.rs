@@ -30,13 +30,15 @@
 //! [OVERRIDE_FOR] wins anyway, and `POST /api/voice/presence/here` sets the
 //! room by hand and restarts the stairs count from there.
 //!
-//! Everything here lives in memory only: nothing is written to disk, so a
-//! restart starts with an empty list. Phones come back as scanners hear them
-//! and get their names again when the app registers.
+//! Only phone names are saved (`MH_BEACONS_FILE`), and only when one is
+//! added, changed or forgotten. Rooms, signal readings and when a phone was
+//! last heard live in memory, so a restart lists the named phones with no
+//! room until scanners hear them again.
 
 use std::{
     collections::{HashMap, VecDeque},
     convert::Infallible,
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -182,6 +184,8 @@ struct StateInner {
 /// Thread-safe multi-person BLE room presence tracker.
 pub struct Presence {
     entity_id: String,
+    /// Where phone names are saved; `None` in tests.
+    names_file: Option<PathBuf>,
     state: Mutex<StateInner>,
     /// Room changes as `GET /api/voice/presence` snapshots, for open app streams.
     events: broadcast::Sender<Value>,
@@ -212,19 +216,36 @@ impl Presence {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "sensor.homevoice_room".to_string());
-        Self { entity_id, state: Mutex::new(StateInner::default()), events: broadcast::channel(32).0 }
+        let path: PathBuf = std::env::var("MH_BEACONS_FILE")
+            .unwrap_or_else(|_| "presence-beacons.json".into())
+            .into();
+        Self::load(entity_id, path)
+    }
+
+    /// Start with the phone names saved at `path`. Each named phone is listed
+    /// (not in a room, never heard) so an old one can be found and removed.
+    fn load(entity_id: String, path: PathBuf) -> Self {
+        let names = load_names(&path);
+        let beacons = names.keys().take(MAX_BEACONS).map(|b| (b.clone(), BeaconTracker::default())).collect();
+        Self {
+            entity_id,
+            names_file: Some(path),
+            state: Mutex::new(StateInner { beacons, names, ..Default::default() }),
+            events: broadcast::channel(32).0,
+        }
     }
 
     #[cfg(test)]
     pub fn new_for_test() -> Self {
         Self {
             entity_id: "sensor.homevoice_room".into(),
+            names_file: None,
             state: Mutex::new(StateInner::default()),
             events: broadcast::channel(32).0,
         }
     }
 
-    /// Associate a `beacon` ID with a person's display name (until MeatHandler restarts).
+    /// Associate a `beacon` ID with a person's display name (saved across restarts).
     pub fn register_person(&self, beacon: &str, person: &str) -> Option<Update> {
         let b = norm_beacon(beacon);
         let p = person.trim();
@@ -233,10 +254,14 @@ impl Presence {
         }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let st = &mut *st;
+        let prev_name = st.names.get(&b).cloned();
         if p.is_empty() {
             st.names.remove(&b);
         } else {
             st.names.insert(b.clone(), p.chars().take(40).collect());
+        }
+        if st.names.get(&b) != prev_name.as_ref() {
+            self.save_names(st);
         }
         let now = Instant::now();
         let (room, _, scanners) = Self::resolve_beacon(st.beacons.entry(b.clone()).or_default(), &st.floors, now);
@@ -813,7 +838,7 @@ impl Presence {
         })
     }
 
-    /// Forget a phone: its name, room and recent moves. A
+    /// Forget a phone: its saved name, room and recent moves. A
     /// phone that is still around shows up again the next time a scanner
     /// hears it, without its name until it registers again. Returns false
     /// when the phone wasn't known.
@@ -824,9 +849,24 @@ impl Presence {
         }
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let st = &mut *st;
-        let known = st.beacons.remove(&b).is_some() | st.names.remove(&b).is_some();
+        let named = st.names.remove(&b).is_some();
+        let known = st.beacons.remove(&b).is_some() | named;
         st.changes.retain(|c| c.beacon != b);
+        if named {
+            self.save_names(st);
+        }
         known
+    }
+
+    /// Write the phone names, the only presence state kept on disk.
+    fn save_names(&self, st: &StateInner) {
+        let Some(ref file) = self.names_file else { return };
+        let data = SavedNames { names: st.names.clone() };
+        if let Ok(json) = serde_json::to_string_pretty(&data) {
+            if let Err(e) = std::fs::write(file, json) {
+                tracing::warn!("presence: can't save phone names to {}: {e}", file.display());
+            }
+        }
     }
 
     pub fn entity_id(&self) -> &str {
@@ -976,6 +1016,23 @@ pub fn person_entity_id(person: &str) -> String {
         "sensor.homevoice_room".to_string()
     } else {
         format!("sensor.homevoice_room_{slug}")
+    }
+}
+
+/// The beacons file: `{"names": {beacon: name}}`. Older files also held
+/// rooms, which are ignored now and dropped at the next save.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct SavedNames {
+    #[serde(default)]
+    names: HashMap<String, String>,
+}
+
+fn load_names(path: &PathBuf) -> HashMap<String, String> {
+    let Ok(s) = std::fs::read_to_string(path) else { return HashMap::new() };
+    match serde_json::from_str::<SavedNames>(&s) {
+        Ok(saved) if !saved.names.is_empty() => saved.names,
+        // The oldest files were a bare beacon -> name map.
+        _ => serde_json::from_str(&s).unwrap_or_default(),
     }
 }
 
@@ -1392,21 +1449,34 @@ mod tests {
     }
 
     #[test]
-    fn forget_removes_the_phone_and_its_moves() {
-        let p = Presence::new_for_test();
+    fn only_names_survive_a_restart_and_forget_removes_the_phone() {
+        let path = std::env::temp_dir().join(format!("mh-beacons-{}.json", std::process::id()));
+        // A file from before: names plus rooms.
+        std::fs::write(&path, r#"{"names":{"1111-2222":"Enoch"},"rooms":{"1111-2222":"Office"}}"#).unwrap();
+        let p = Presence::load("sensor.x".into(), path.clone());
+        let v = p.people();
+        assert_eq!(v["people"][0]["person"], "Enoch");
+        assert!(v["people"][0]["room"].is_null(), "rooms are not restored");
+        assert!(v["people"][0]["last_heard_s"].is_null());
+
         let t0 = Instant::now();
-        p.register_person("1111-2222", "Enoch");
-        p.record_at("1111-2222", "Office", -54.0, 0.0, t0);
         p.register_person("3333-4444", "Old phone");
         p.record_at("3333-4444", "Loft", -60.0, 0.0, t0);
+        p.register_person("1111-2222", "Enoch C");
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(!saved.contains("rooms") && !saved.contains("Loft"), "only names are written: {saved}");
 
+        let p = Presence::load("sensor.x".into(), path.clone());
+        assert_eq!(p.people()["people"].as_array().unwrap().len(), 2);
         assert!(p.forget("3333-4444"));
         assert!(!p.forget("3333-4444"));
-        let v = p.people_at(t0);
-        let people = v["people"].as_array().unwrap();
-        assert_eq!(people.len(), 1);
-        assert_eq!(people[0]["person"], "Enoch");
-        assert!(v["changes"].as_array().unwrap().iter().all(|c| c["beacon"] != "3333-4444"));
+        assert!(p.people()["changes"].as_array().unwrap().iter().all(|c| c["beacon"] != "3333-4444"));
+
+        let p = Presence::load("sensor.x".into(), path.clone());
+        let v = p.people();
+        assert_eq!(v["people"].as_array().unwrap().len(), 1);
+        assert_eq!(v["people"][0]["person"], "Enoch C");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

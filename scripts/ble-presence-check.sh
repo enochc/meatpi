@@ -73,6 +73,7 @@ echo "meathandler: $(systemctl is-active meathandler)  binary: $(ls -l --time-st
 # MeatHandler's plain HTTP port comes from its own settings on the Pi.
 MP=$(grep -E '^MH_HTTP_ADDR=' /etc/meathandler/env 2>/dev/null | cut -d= -f2- | tr -d '"' | sed 's/.*://')
 echo "presence API:"; curl -s -m 5 -w '  [HTTP %{http_code}]\n' -H "Authorization: Bearer $MT" "http://127.0.0.1:$MP/api/voice/presence"
+ls -l /var/lib/meathandler/presence-beacons.json 2>/dev/null && cat /var/lib/meathandler/presence-beacons.json
 journalctl -u meathandler --since -3h --no-pager | grep -iE 'presence|homevoice_room' | tail -10
 echo "-- 15 s live scan with the service stopped (HomeVoice phones show as [HomeVoice phone])"
 [ -f "$HOME_PIBLE/ble_scanner.py" ] && install -m 0755 "$HOME_PIBLE/ble_scanner.py" /usr/local/bin/homevoice-ble-scanner.py
