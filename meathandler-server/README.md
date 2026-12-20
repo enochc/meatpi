@@ -148,10 +148,18 @@ MH_ARBITRATOR_TOKEN=<token from `arbitrator client add meathandler`>
 ```
 
 and restart MeatHandler. The phone keeps calling `/api/voice` with
-`MH_VOICE_TOKEN`; MeatHandler checks it, works out the room from BLE
-presence, and forwards to Arbitrator's `/v1/voice`. `/api/voice/refresh`,
-`/api/voice/rooms` and `/api/voice/facts` go the same way, and `/v1/*` is
-passed through as-is for Arbitrator's own clients. Automations and presence
-stay here. MeatHandler then stops loading the device list and warming the
+`MH_VOICE_TOKEN`; MeatHandler checks it and forwards to Arbitrator's
+`/v1/voice` with the phone's beacon, and Arbitrator looks up the phone's room.
+`/api/voice/refresh`, `/api/voice/rooms` and `/api/voice/facts` go the same
+way, and `/v1/*` is passed through as-is for Arbitrator's own clients.
+
+BLE room presence runs in Arbitrator too. The scanners and the older phone
+app keep posting to `/api/voice/presence...` here, and MeatHandler passes
+each request on to Arbitrator's `/v1/presence/*` (see `presence.rs`), so no
+scanner needs new settings. Without the two lines above those routes answer
+`503`. Phone names that MeatHandler used to save in
+`/var/lib/meathandler/presence-beacons.json` can be copied into Arbitrator
+once with `scripts/arbitrator-deploy.sh --import-phones` in the
+HomeArbitrator repo. Automations stay here. MeatHandler then stops loading the device list and warming the
 LLM, and Arbitrator logs the commands. Remove both lines and restart to go
 back.
