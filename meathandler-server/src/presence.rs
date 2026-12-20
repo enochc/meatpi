@@ -36,7 +36,7 @@
 //! room until scanners hear them again.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     convert::Infallible,
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -170,6 +170,9 @@ struct StateInner {
     beacons: HashMap<String, BeaconTracker>,
     /// beacon_id -> friendly person name (e.g. "7a3f-19b2" -> "Enoch").
     names: HashMap<String, String>,
+    /// Phones whose name was set by hand (People panel). The phone's own
+    /// registration no longer changes it.
+    custom: HashSet<String>,
     /// scanner room -> its last report.
     scanners: HashMap<String, ScannerStat>,
     /// Lower-case room name -> its floor, and when it was loaded.
@@ -225,12 +228,13 @@ impl Presence {
     /// Start with the phone names saved at `path`. Each named phone is listed
     /// (not in a room, never heard) so an old one can be found and removed.
     fn load(entity_id: String, path: PathBuf) -> Self {
-        let names = load_names(&path);
-        let beacons = names.keys().take(MAX_BEACONS).map(|b| (b.clone(), BeaconTracker::default())).collect();
+        let saved = load_names(&path);
+        let beacons = saved.names.keys().take(MAX_BEACONS).map(|b| (b.clone(), BeaconTracker::default())).collect();
+        let custom = saved.custom.into_iter().filter(|b| saved.names.contains_key(b)).collect();
         Self {
             entity_id,
             names_file: Some(path),
-            state: Mutex::new(StateInner { beacons, names, ..Default::default() }),
+            state: Mutex::new(StateInner { beacons, names: saved.names, custom, ..Default::default() }),
             events: broadcast::channel(32).0,
         }
     }
@@ -255,7 +259,9 @@ impl Presence {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let st = &mut *st;
         let prev_name = st.names.get(&b).cloned();
-        if p.is_empty() {
+        if st.custom.contains(&b) {
+            // A name set by hand wins over the one the phone registers.
+        } else if p.is_empty() {
             st.names.remove(&b);
         } else {
             st.names.insert(b.clone(), p.chars().take(40).collect());
@@ -586,6 +592,7 @@ impl Presence {
             people.push(json!({
                 "beacon": k,
                 "person": person,
+                "custom_name": st.custom.contains(&k),
                 "room": room,
                 "last_heard_s": t.last_any.map(|ts| now.saturating_duration_since(ts).as_secs()),
                 "motion": motion_json(t.motion, now),
@@ -838,6 +845,31 @@ impl Presence {
         })
     }
 
+    /// Set a phone's name by hand, from the People panel. It sticks: the
+    /// phone registering its own name no longer changes it. An empty `name`
+    /// hands naming back to the phone (the name stays until it registers).
+    /// Returns false for an unknown phone or a name over 40 characters.
+    pub fn set_name(&self, beacon: &str, name: &str) -> bool {
+        let b = norm_beacon(beacon);
+        let name = name.trim();
+        if b.is_empty() || name.chars().count() > 40 {
+            return false;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let st = &mut *st;
+        if !st.beacons.contains_key(&b) && !st.names.contains_key(&b) {
+            return false;
+        }
+        if name.is_empty() {
+            st.custom.remove(&b);
+        } else {
+            st.names.insert(b.clone(), name.to_string());
+            st.custom.insert(b);
+        }
+        self.save_names(st);
+        true
+    }
+
     /// Forget a phone: its saved name, room and recent moves. A
     /// phone that is still around shows up again the next time a scanner
     /// hears it, without its name until it registers again. Returns false
@@ -849,6 +881,7 @@ impl Presence {
         }
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let st = &mut *st;
+        st.custom.remove(&b);
         let named = st.names.remove(&b).is_some();
         let known = st.beacons.remove(&b).is_some() | named;
         st.changes.retain(|c| c.beacon != b);
@@ -861,7 +894,9 @@ impl Presence {
     /// Write the phone names, the only presence state kept on disk.
     fn save_names(&self, st: &StateInner) {
         let Some(ref file) = self.names_file else { return };
-        let data = SavedNames { names: st.names.clone() };
+        let mut custom: Vec<String> = st.custom.iter().cloned().collect();
+        custom.sort();
+        let data = SavedNames { names: st.names.clone(), custom };
         if let Ok(json) = serde_json::to_string_pretty(&data) {
             if let Err(e) = std::fs::write(file, json) {
                 tracing::warn!("presence: can't save phone names to {}: {e}", file.display());
@@ -1025,14 +1060,17 @@ pub fn person_entity_id(person: &str) -> String {
 struct SavedNames {
     #[serde(default)]
     names: HashMap<String, String>,
+    /// Beacons whose name was set by hand.
+    #[serde(default)]
+    custom: Vec<String>,
 }
 
-fn load_names(path: &PathBuf) -> HashMap<String, String> {
-    let Ok(s) = std::fs::read_to_string(path) else { return HashMap::new() };
+fn load_names(path: &PathBuf) -> SavedNames {
+    let Ok(s) = std::fs::read_to_string(path) else { return SavedNames::default() };
     match serde_json::from_str::<SavedNames>(&s) {
-        Ok(saved) if !saved.names.is_empty() => saved.names,
+        Ok(saved) if !saved.names.is_empty() => saved,
         // The oldest files were a bare beacon -> name map.
-        _ => serde_json::from_str(&s).unwrap_or_default(),
+        _ => SavedNames { names: serde_json::from_str(&s).unwrap_or_default(), custom: Vec::new() },
     }
 }
 
@@ -1044,6 +1082,7 @@ pub fn routes() -> Router<Arc<Voice>> {
         .route("/api/voice/presence/motion", post(post_motion))
         .route("/api/voice/presence/here", post(post_here))
         .route("/api/voice/presence/forget", post(post_forget))
+        .route("/api/voice/presence/name", post(post_name))
         .route("/api/voice/presence/events", get(presence_events))
 }
 
@@ -1085,6 +1124,13 @@ struct AwayRequest {
 #[derive(Deserialize)]
 struct ForgetRequest {
     beacon: String,
+}
+
+#[derive(Deserialize)]
+struct NameRequest {
+    beacon: String,
+    #[serde(default)]
+    name: String,
 }
 
 #[derive(Deserialize)]
@@ -1182,6 +1228,20 @@ async fn post_forget(State(v): State<Arc<Voice>>, headers: HeaderMap, Json(req):
         tracing::info!(beacon = %norm_beacon(&req.beacon), "presence: phone forgotten");
     }
     Json(json!({ "ok": true, "removed": removed })).into_response()
+}
+
+/// `POST /api/voice/presence/name {beacon, name}`: rename a phone by hand.
+/// The name sticks over the one the phone registers; an empty name hands
+/// naming back to the phone.
+async fn post_name(State(v): State<Arc<Voice>>, headers: HeaderMap, Json(req): Json<NameRequest>) -> Response {
+    if !authorized(&v, &headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    if !v.presence.set_name(&req.beacon, &req.name) {
+        return (StatusCode::BAD_REQUEST, "unknown phone, or name over 40 characters").into_response();
+    }
+    tracing::info!(beacon = %norm_beacon(&req.beacon), name = %req.name.trim(), "presence: phone renamed by hand");
+    Json(json!({ "ok": true })).into_response()
 }
 
 /// `POST /api/voice/presence/motion {beacon, moving}`: the phone started or
@@ -1463,6 +1523,10 @@ mod tests {
         p.register_person("3333-4444", "Old phone");
         p.record_at("3333-4444", "Loft", -60.0, 0.0, t0);
         p.register_person("1111-2222", "Enoch C");
+        // A name set by hand sticks over the phone's own.
+        assert!(p.set_name("1111-2222", "Dad"));
+        p.register_person("1111-2222", "Pixel 9");
+        assert!(!p.set_name("9999-0000", "Nobody"));
         let saved = std::fs::read_to_string(&path).unwrap();
         assert!(!saved.contains("rooms") && !saved.contains("Loft"), "only names are written: {saved}");
 
@@ -1475,7 +1539,14 @@ mod tests {
         let p = Presence::load("sensor.x".into(), path.clone());
         let v = p.people();
         assert_eq!(v["people"].as_array().unwrap().len(), 1);
-        assert_eq!(v["people"][0]["person"], "Enoch C");
+        assert_eq!(v["people"][0]["person"], "Dad");
+        assert_eq!(v["people"][0]["custom_name"], true);
+        p.register_person("1111-2222", "Pixel 9");
+        assert_eq!(p.people()["people"][0]["person"], "Dad");
+        // Handing naming back: the phone's next registration wins again.
+        assert!(p.set_name("1111-2222", ""));
+        p.register_person("1111-2222", "Enoch");
+        assert_eq!(p.people()["people"][0]["person"], "Enoch");
         let _ = std::fs::remove_file(&path);
     }
 
