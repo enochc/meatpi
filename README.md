@@ -123,8 +123,8 @@ without a display and is shared verbatim by both targets.
 
 `home-arbitrator/` is a git submodule of
 [HomeArbitrator](https://github.com/enochc/HomeArbitrator), which now holds
-HomeVoice (the push-to-talk phone app and the EVK LLM app) and will hold the
-Home Arbitrator service. Fetch it with `git submodule update --init`.
+the Home Arbitrator service and its app, the EVK LLM app and the room
+scanners. Fetch it with `git submodule update --init`.
 
 The submodule tracks HomeArbitrator's `main`, but git still records one commit
 here so builds are reproducible. To move to the latest `main`:

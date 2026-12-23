@@ -1,5 +1,6 @@
 //! Forwarding to Home Arbitrator, the service that now owns the home's
-//! database and the voice pipeline (github.com/enochc/HomeArbitrator).
+//! database, voice assistant, automations and room presence
+//! (github.com/enochc/HomeArbitrator).
 //!
 //! Off unless `MH_ARBITRATOR_URL` is set (e.g. `http://127.0.0.1:<port>`). Then:
 //!
@@ -8,16 +9,9 @@
 //!   headers go along too, so Arbitrator's `/v1/alexa` can check that a
 //!   request really came from Amazon (it checks the exact body, which is
 //!   passed through byte for byte).
-//! - The phone's voice routes (`/api/voice`, `/api/voice/refresh`,
-//!   `/api/voice/rooms`, `/api/voice/facts`) still check `MH_VOICE_TOKEN`
-//!   here and are then sent to Arbitrator's `/v1/voice...` with
-//!   `MH_ARBITRATOR_TOKEN`, with the phone's beacon so Arbitrator can look up
-//!   its room. The phone app needs no change. See voice.rs.
-//! - Room presence (`/api/voice/presence...`, the scanners and the older
-//!   phone app) is passed on the same way. See presence.rs.
-//!
-//! Automations stay in MeatHandler. Unset `MH_ARBITRATOR_URL` to go back to
-//! MeatHandler's own voice pipeline (without room presence).
+//! - The BLE room scanners' reports (`/api/voice/presence`) still check
+//!   `MH_VOICE_TOKEN` here and are then sent on with `MH_ARBITRATOR_TOKEN`.
+//!   See presence.rs.
 
 use std::{io::Read, sync::Arc, time::Duration};
 
@@ -33,7 +27,7 @@ use axum::{
 pub struct Arbitrator {
     url: String,
     /// `MH_ARBITRATOR_TOKEN`: the Arbitrator client token MeatHandler uses for
-    /// the phone's voice routes (`arbitrator client add meathandler`).
+    /// the scanners' reports (`arbitrator client add meathandler`).
     token: Option<String>,
 }
 
@@ -50,14 +44,14 @@ impl Arbitrator {
         let url = std::env::var("MH_ARBITRATOR_URL").ok().map(|u| u.trim().trim_end_matches('/').to_string());
         let url = url.filter(|u| !u.is_empty())?;
         let token = std::env::var("MH_ARBITRATOR_TOKEN").ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
-        Some(Self { url, token })
+        Some(Self::new(url, token))
     }
 
-    pub fn url(&self) -> &str {
-        &self.url
+    pub fn new(url: String, token: Option<String>) -> Self {
+        Self { url, token }
     }
 
-    /// Whether the voice routes can be sent on (they need MeatHandler's own token).
+    /// Whether scanner reports can be sent on (they need MeatHandler's own token).
     pub fn has_token(&self) -> bool {
         self.token.is_some()
     }
@@ -117,7 +111,7 @@ impl Reply {
 
 /// Run a forwarded call off the async workers. Arbitrator not answering is
 /// a 502 with Arbitrator's error shape.
-pub async fn forward<F>(f: F) -> Response
+async fn forward<F>(f: F) -> Response
 where
     F: FnOnce() -> anyhow::Result<Reply> + Send + 'static,
 {
@@ -138,9 +132,9 @@ where
 const ALEXA_HEADERS: [&str; 2] = ["SignatureCertChainUrl", "Signature-256"];
 
 /// `/v1/*`, passed through with the caller's own Authorization.
-pub fn router(a: Arbitrator) -> Router {
+pub fn router(a: Arc<Arbitrator>) -> Router {
     tracing::info!(url = %a.url, "forwarding /v1 to Arbitrator");
-    Router::new().route("/v1/*rest", any(pass_through)).with_state(Arc::new(a))
+    Router::new().route("/v1/*rest", any(pass_through)).with_state(a)
 }
 
 async fn pass_through(

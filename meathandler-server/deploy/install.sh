@@ -60,28 +60,16 @@ set_default MH_WEB_DIR /usr/local/share/meathandler/web
 set_default MH_HISTORY_DRIVING_SECS 0
 set_default MH_HISTORY_CHARGING_SECS 60
 set_default MH_HISTORY_IDLE_SECS 600
-# Voice commands from the phone app (POST /api/voice). The LLM is llama-server
-# on the EVK. Add MH_HA_TOKEN (a Home Assistant long-lived token) by hand.
+# The room scanners' token (POST /api/voice/presence).
 set_default MH_VOICE_TOKEN "$(openssl rand -hex 24)"
-# To hand voice to Home Arbitrator (and serve its /v1 API through this TLS
-# port), add by hand: MH_ARBITRATOR_URL=http://<ARB_LISTEN> and
-# MH_ARBITRATOR_TOKEN=<token from `arbitrator client add meathandler`>.
-# Remove them to go back to MeatHandler's own voice pipeline.
-# House facts the voice assistant remembers, and its command log. The log
-# rotates at MH_VOICE_LOG_MAX_MB per file, keeping MH_VOICE_LOG_KEEP old files
-# (default at most ~20 MB in all); MH_VOICE_LOG_MAX_MB=0 turns it off.
-set_default MH_FACTS_FILE /var/lib/meathandler/house-facts.md
-set_default MH_VOICE_LOG /var/lib/meathandler/voice-log.jsonl
-set_default MH_VOICE_LOG_MAX_MB 5
-set_default MH_VOICE_LOG_KEEP 3
-# Which of the LLM's spoken answers voice uses; written with the defaults on
-# first start, edit it any time (see house.rs).
-set_default MH_ANSWER_RULES /var/lib/meathandler/answer-rules.json
+# To serve Home Arbitrator's /v1 API through this TLS port and pass it the
+# room scanners' reports, add by hand: MH_ARBITRATOR_URL=http://<ARB_LISTEN>
+# and MH_ARBITRATOR_TOKEN=<token from `arbitrator client add meathandler`>.
 set_default RUST_LOG info
-# Addresses and ports (listeners, Home Assistant upstream, the LLM). They come
+# Addresses and ports (listeners, Home Assistant upstream). They come
 # from the deploy machine's .env on a first install; see .env.example.
 # MH_HA_ADDR is Home Assistant's own HTTPS port: forward it on the router too.
-for key in MH_HTTP_ADDR MH_HTTPS_ADDR MH_HA_UPSTREAM MH_HA_ADDR MH_LLM_URL; do
+for key in MH_HTTP_ADDR MH_HTTPS_ADDR MH_HA_UPSTREAM MH_HA_ADDR; do
   if [ -n "${!key:-}" ]; then
     set_default "$key" "${!key}"
   elif ! grep -q "^$key=" "$ENV"; then

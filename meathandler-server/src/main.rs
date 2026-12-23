@@ -14,10 +14,10 @@
 //! Addresses and ports have no built-in defaults: they live only in the
 //! Pi's `/etc/meathandler/env`, never in the repo.
 //!
-//! With `MH_VOICE_TOKEN` set, `POST /api/voice` takes spoken commands from the
-//! phone app and runs them through the EVK's LLM and Home Assistant (voice.rs),
-//! or hands them to Home Arbitrator when `MH_ARBITRATOR_URL` is set, which
-//! also forwards `/v1/*` there (arbitrator.rs).
+//! With `MH_ARBITRATOR_URL` set, `/v1/*` is forwarded to Home Arbitrator, which
+//! runs the voice assistant, automations and room presence (arbitrator.rs).
+//! With `MH_ARBITRATOR_TOKEN` and `MH_VOICE_TOKEN` set too, the BLE room
+//! scanners' reports to `/api/voice/presence` go there as well (presence.rs).
 //!
 //! Ingest needs `Authorization: Bearer $MH_TOKEN`. The dashboard and read
 //! API need HTTP Basic auth when `MH_DASH_PASS` is set.
@@ -53,15 +53,11 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use tracing_subscriber::EnvFilter;
 
-mod automations;
+mod arbitrator;
 mod battery_mqtt;
 mod charge_watch;
-mod arbitrator;
 mod ha_proxy;
-mod house;
 mod presence;
-mod voice;
-mod weather;
 
 const SCHEMA: &str = "
 PRAGMA journal_mode=WAL;
@@ -243,19 +239,21 @@ async fn main() -> anyhow::Result<()> {
         .route("/healthz", get(|| async { "ok" }))
         .route("/api/wican", post(ingest))
         .with_state(state);
-    // Phone voice app (see voice.rs). Off unless MH_VOICE_TOKEN is set.
-    let app = match voice::Voice::from_env() {
-        Some(v) => app.merge(voice::router(v)),
+    // Home Arbitrator's API through this TLS port (see arbitrator.rs), and the
+    // room scanners' reports (see presence.rs). Off unless MH_ARBITRATOR_URL
+    // is set.
+    let app = match arbitrator::Arbitrator::from_env().map(Arc::new) {
+        Some(a) => {
+            let app = app.merge(arbitrator::router(a.clone()));
+            match presence::Presence::from_env(a) {
+                Some(p) => app.merge(presence::router(p)),
+                None => app,
+            }
+        }
         None => {
-            tracing::info!("MH_VOICE_TOKEN not set, voice commands off");
+            tracing::info!("MH_ARBITRATOR_URL not set, /v1 and room scanner reports are off");
             app
         }
-    };
-    // Home Arbitrator's API through this TLS port (see arbitrator.rs). Off
-    // unless MH_ARBITRATOR_URL is set.
-    let app = match arbitrator::Arbitrator::from_env() {
-        Some(a) => app.merge(arbitrator::router(a)),
-        None => app,
     };
 
     let http_addr: SocketAddr = env_addr("MH_HTTP_ADDR")?;

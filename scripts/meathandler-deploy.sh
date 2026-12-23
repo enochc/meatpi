@@ -108,7 +108,7 @@ step "Installing and restarting (sudo asks for your password)"
 # SEND_TEST=0: no ntfy test notification on every deploy.
 ssh -t "$HOST" "cd ~/meathandler-install && chmod +x install.sh gen-certs.sh && sudo SEND_TEST=0 \
   MH_PUBLIC_HOST='${MH_PUBLIC_HOST:-}' MH_HTTP_ADDR='${MH_HTTP_ADDR:-}' MH_HTTPS_ADDR='${MH_HTTPS_ADDR:-}' \
-  MH_HA_UPSTREAM='${MH_HA_UPSTREAM:-}' MH_HA_ADDR='${MH_HA_ADDR:-}' MH_LLM_URL='${MH_LLM_URL:-}' ./install.sh"
+  MH_HA_UPSTREAM='${MH_HA_UPSTREAM:-}' MH_HA_ADDR='${MH_HA_ADDR:-}' ./install.sh"
 
 check
 echo

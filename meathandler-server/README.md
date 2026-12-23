@@ -136,30 +136,32 @@ The dashboard header has a **Home** link to it.
   `trusted_proxies` entry is needed. Leave `ip_ban_enabled` off, or one bad
   login would ban the proxy and lock everyone out.
 
-## Voice through Home Arbitrator
+## Home Arbitrator
 
-The voice pipeline also runs in [Home Arbitrator](https://github.com/enochc/HomeArbitrator),
-which builds the model's device list from its own database (names, aliases
-and rooms set in its app). To hand voice to it, add to `/etc/meathandler/env`:
+[Home Arbitrator](https://github.com/enochc/HomeArbitrator) runs the voice
+assistant, house facts, weather, automations and room presence. It listens on
+this Pi's loopback only, and MeatHandler is its way in. Add to
+`/etc/meathandler/env` and restart MeatHandler:
 
 ```
 MH_ARBITRATOR_URL=http://127.0.0.1:<port>   # Arbitrator's ARB_LISTEN
 MH_ARBITRATOR_TOKEN=<token from `arbitrator client add meathandler`>
 ```
 
-and restart MeatHandler. The phone keeps calling `/api/voice` with
-`MH_VOICE_TOKEN`; MeatHandler checks it and forwards to Arbitrator's
-`/v1/voice` with the phone's beacon, and Arbitrator looks up the phone's room.
-`/api/voice/refresh`, `/api/voice/rooms` and `/api/voice/facts` go the same
-way, and `/v1/*` is passed through as-is for Arbitrator's own clients.
+- `/v1/*` is passed through as-is, over the same HTTPS port and certificates.
+  The Arbitrator app and the Alexa relay use it with their own Arbitrator
+  tokens (`arbitrator.rs`).
+- The BLE room scanners post to `POST /api/voice/presence` with
+  `MH_VOICE_TOKEN`. MeatHandler checks it and sends the report on to
+  `/v1/presence/report` (`presence.rs`). `GET /api/voice/presence` with the
+  same token shows who is where, to check a scanner.
 
-BLE room presence runs in Arbitrator too. The scanners and the older phone
-app keep posting to `/api/voice/presence...` here, and MeatHandler passes
-each request on to Arbitrator's `/v1/presence/*` (see `presence.rs`), so no
-scanner needs new settings. Without the two lines above those routes answer
-`503`. Phone names that MeatHandler used to save in
-`/var/lib/meathandler/presence-beacons.json` can be copied into Arbitrator
-once with `scripts/arbitrator-deploy.sh --import-phones` in the
-HomeArbitrator repo. Automations stay here. MeatHandler then stops loading the device list and warming the
-LLM, and Arbitrator logs the commands. Remove both lines and restart to go
-back.
+Without these lines both are off, and scanner reports get a `404`.
+
+The old voice routes (`/api/voice`, its `refresh`, `rooms`, `facts` and
+`automations`) and the phone's `/api/voice/presence/*` routes are gone.
+These settings do nothing any more and can be deleted from the env file:
+`MH_LLM_URL`, `MH_HA_URL`, `MH_HA_ASSIST`, `MH_FACTS_FILE`, `MH_VOICE_LOG`,
+`MH_VOICE_LOG_MAX_MB`, `MH_VOICE_LOG_KEEP`, `MH_ANSWER_RULES`. MeatHandler no
+longer reads `MH_HA_TOKEN` either, but Arbitrator's first install copies it
+from here.

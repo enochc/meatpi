@@ -4,12 +4,11 @@
 
 - **Create rules by voice.** Today the voice assistant can only turn existing
   automations on or off, or run them ("turn off the arriving home automation").
-  It can't write new ones. Rules are written as YAML in
-  `homevoice/home-assistant/arrive-leave.yaml` (in HomeArbitrator) and installed from
-  HomeVoice > Settings > Home & Away. Idea: let the LLM fill in a few fixed
-  rule shapes (when I enter/leave a room, at a time, at sunset; turn a device
-  on/off), show the result on the phone, and install only after a tap to
-  confirm. Free-form YAML from a small local model is too easy to get wrong.
+  It can't write new ones; those are made in Arbitrator's automation editor.
+  Idea: let the LLM fill in a few fixed rule shapes (when I enter/leave a room,
+  at a time, at sunset; turn a device on/off), show the result on the phone, and
+  install only after a tap to confirm. Free-form YAML from a small local model
+  is too easy to get wrong.
 
 - **Route by command type instead of English keywords** (for
   internationalization). Have the LLM classify each sentence first:
@@ -32,13 +31,10 @@
   Bluetooth adapter. The per-minute "heard Nx" log line shows which helps.
 - Maybe keep readings longer than 30 s before calling them stale when the
   phone is in low-power mode (1 broadcast a second).
-- Push room changes to the phone while HomeVoice is closed or asleep (would
+- Push room changes to the phone while the Arbitrator app is closed or asleep (would
   need Firebase or UnifiedPush). Live updates while the app is open are done.
 - Loft light: also turn it on if I'm already in the loft when the sun sets.
-- Kotlin changes from 2026-12-06 (low-power beacon, Faster room changes,
-  scanner list in Rooms, live room updates) need a build and a commit.
 
 ## Cleanup
 
-- Review Gemini's BLE commits as a whole and simplify where the Wi-Fi room
-  map and BLE presence overlap.
+- Review Gemini's BLE commits as a whole.
