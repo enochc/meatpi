@@ -57,6 +57,7 @@ mod arbitrator;
 mod battery_mqtt;
 mod charge_watch;
 mod ha_proxy;
+mod listen;
 mod presence;
 
 const SCHEMA: &str = "
@@ -261,21 +262,21 @@ async fn main() -> anyhow::Result<()> {
     let tls = axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(tls_config()?));
 
     if let Some(upstream) = std::env::var("MH_HA_UPSTREAM").ok().filter(|u| !u.trim().is_empty()) {
-        let ha_addr: SocketAddr = env_addr("MH_HA_ADDR")?;
+        let ha_listener = listen::bind(env_addr("MH_HA_ADDR")?)?;
         // Bytes are piped straight to Home Assistant, which only speaks HTTP/1.1.
         let mut ha_tls = tls_config()?;
         ha_tls.alpn_protocols = vec![b"http/1.1".to_vec()];
         let ha_tls = Arc::new(ha_tls);
         tokio::spawn(async move {
-            if let Err(e) = ha_proxy::run(ha_addr, upstream, ha_tls).await {
+            if let Err(e) = ha_proxy::run(ha_listener, upstream, ha_tls).await {
                 tracing::error!("home assistant proxy stopped: {e:#}");
             }
         });
     }
 
     tracing::info!(%http_addr, %https_addr, %db_path, "meathandler listening");
-    let http = axum_server::bind(http_addr).serve(app.clone().into_make_service());
-    let https = axum_server::bind_rustls(https_addr, tls).serve(app.into_make_service());
+    let http = listen::http(listen::bind(http_addr)?).serve(app.clone().into_make_service());
+    let https = axum_server::from_tcp_rustls(listen::bind(https_addr)?, tls).serve(app.into_make_service());
     tokio::try_join!(http, https)?;
     Ok(())
 }

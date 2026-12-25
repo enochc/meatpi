@@ -11,6 +11,8 @@ ExecStart=/usr/local/bin/meathandler-server
 WorkingDirectory=/var/lib/meathandler
 Restart=on-failure
 RestartSec=3
+# Every connection is an open file, and the default of 1024 is easy to use up.
+LimitNOFILE=8192
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true

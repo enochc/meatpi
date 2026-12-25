@@ -10,14 +10,15 @@
 //! Pi and needs no `trusted_proxies` entry. Keep Home Assistant's `ip_ban`
 //! off, or one bad login would lock everyone out through this proxy.
 
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use rustls::ServerConfig;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 
-pub async fn run(listen: SocketAddr, upstream: String, tls: Arc<ServerConfig>) -> anyhow::Result<()> {
-    let listener = TcpListener::bind(listen).await?;
+pub async fn run(listener: std::net::TcpListener, upstream: String, tls: Arc<ServerConfig>) -> anyhow::Result<()> {
+    let listener = TcpListener::from_std(listener)?;
+    let listen = listener.local_addr()?;
     let acceptor = TlsAcceptor::from(tls);
     tracing::info!(%listen, %upstream, "home assistant proxy listening");
     loop {
